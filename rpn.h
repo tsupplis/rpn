@@ -125,7 +125,7 @@ rpn_value_t rpn_value_complex(double re, double im);
  * the text reads back as a real).  Complex values print as "(re,im)".
  * c may be NULL, which selects the default mode.
  * Returns 0 on success, -1 if the buffer is too small or the value is
- * of an unsupported tag.
+ * of an unsupported tag or contains a non-finite component.
  */
 int rpn_format(const rpn_ctx_t *c, const rpn_value_t *v, char *buf,
                size_t bufsz);
@@ -136,7 +136,8 @@ int rpn_format(const rpn_ctx_t *c, const rpn_value_t *v, char *buf,
  *   returns  1  and fills *out   for a valid literal,
  *            0                   if the token is not a number,
  *           -1                   if it looks like a number but is not
- *                                representable (for example 1e999).
+ *                                representable (for example 1e999), or a
+ *                                complex component exceeds RPN_MAX_TOKEN.
  * The token must already be lower case (rpn_next_token does that).
  */
 int rpn_parse_number(const char *token, rpn_value_t *out);
@@ -152,7 +153,8 @@ int rpn_parse_number(const char *token, rpn_value_t *out);
  *   alloc    return `size` bytes of storage or NULL.
  *   release  free storage returned by alloc.
  *   out      text output (used by commands that print).
- *   error    called once for every failed rpn_exec() with the error code
+ *   error    called once for each failed execution or unfinished source
+ *            at rpn_end_input(), with the error code
  *            and a message such as "stack underflow (swap)".
  */
 typedef struct rpn_env_t {
@@ -181,7 +183,8 @@ void rpn_free(rpn_ctx_t *c);
  */
 int rpn_exec(rpn_ctx_t *c, const char *text);
 
-/* Error code and message of the most recent rpn_exec() (RPN_OK / ""). */
+/* Last execution status (RPN_OK / "" on success). An unfinished source
+ * reported by rpn_end_input() also sets this status. */
 int rpn_last_error(const rpn_ctx_t *c);
 const char *rpn_last_error_message(const rpn_ctx_t *c);
 
@@ -217,6 +220,20 @@ int rpn_push(rpn_ctx_t *c, const rpn_value_t *v);
  */
 int rpn_in_program(const rpn_ctx_t *c);
 
+/* Finish one input source. An unfinished group or definition is discarded
+ * and reported as RPN_E_PROGRAM. Earlier completed definitions survive.
+ * Call between sources, never between chunks of the same source. */
+int rpn_end_input(rpn_ctx_t *c);
+
+/* Disposition of a front-end command after preceding atoms have run.
+ * GROUP means feed the token as group data, BLOCK means a stored body,
+ * SKIP consumes the pending conditional, and RUN permits the host action.
+ * Call exactly once per recognized front-end command. */
+enum {
+    RPN_HOST_RUN, RPN_HOST_SKIP, RPN_HOST_GROUP, RPN_HOST_BLOCK
+};
+int rpn_host_command(rpn_ctx_t *c);
+
 /* ------------------------------------------------------------------ */
 /* Lexer                                                              */
 /* ------------------------------------------------------------------ */
@@ -230,6 +247,9 @@ int rpn_in_program(const rpn_ctx_t *c);
  *            0  end of text,
  *           -1  token longer than bufsz - 1 (it is skipped; buf holds
  *               its truncated start).
+ * With bufsz == 0, returns -1 without writing or advancing *pp. With
+ * bufsz == 1, nonempty tokens (including braces) are skipped and return
+ * -1 with an empty buffer; end of input still returns 0.
  */
 int rpn_next_token(const char **pp, char *buf, size_t bufsz);
 

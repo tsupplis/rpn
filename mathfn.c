@@ -42,7 +42,7 @@ static double r_log1p(double x)
     if (u == 1.0) {
         return x;
     }
-    return log(u) * x / (u - 1.0);
+    return log(u) * (x / (u - 1.0));
 }
 
 static double r_expm1(double x)
@@ -58,7 +58,7 @@ static double r_expm1(double x)
     if (u - 1.0 == -1.0) {
         return -1.0;
     }
-    return (u - 1.0) * x / log(u);
+    return (u - 1.0) * (x / log(u));
 }
 
 /* log2, exact on powers of two. */

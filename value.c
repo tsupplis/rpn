@@ -173,6 +173,10 @@ int rpn_num_parse(const char *s, rpn_value_t *out, int *err)
         return 0;
     }
     k = (size_t)(comma - s) - 1;          /* length of the real part */
+    if (k >= sizeof part || n - (size_t)(comma - s) - 2 >= sizeof part) {
+        *err = RPN_E_TOKEN_TOO_LONG;
+        return -1;
+    }
     memcpy(part, s + 1, k);
     part[k] = '\0';
     r1 = scalar_parse(part, &re, err);
@@ -246,10 +250,16 @@ static void fmt_sci(char *buf, double x, int digits)
  */
 static void fmt_eng(char *buf, double x, int digits)
 {
-    int e, e3 = 0;
+    int e, e3 = 0, offset = 0;
     double ax = fabs(x);
 
     if (ax != 0.0) {
+        /* Keep the power of ten used as divisor in the normal range. */
+        if (ax < 1e-300) {
+            x *= 1e300;
+            ax = fabs(x);
+            offset = -300;
+        }
         e = (int)floor(log10(ax));
         e3 = (e >= 0) ? (e / 3) * 3 : -((-e + 2) / 3) * 3;
         if (ax / pow(10.0, (double)e3) < 1.0) {
@@ -263,7 +273,7 @@ static void fmt_eng(char *buf, double x, int digits)
     } else {
         sprintf(buf, "%.*f", digits, 0.0);
     }
-    sprintf(buf + strlen(buf), "e%d", e3);
+    sprintf(buf + strlen(buf), "e%d", e3 + offset);
 }
 
 static void fmt_real(const rpn_ctx_t *c, char *buf, double x)
@@ -299,10 +309,16 @@ int rpn_format(const rpn_ctx_t *c, const rpn_value_t *v, char *buf,
         return 0;
     }
     if (v->tag == RPN_T_REAL) {
+        if (!RPN_FINITE(v->u.r)) {
+            return -1;
+        }
         fmt_real(c, buf, v->u.r);
         return 0;
     }
     if (v->tag == RPN_T_COMPLEX) {
+        if (!RPN_FINITE(v->u.c.re) || !RPN_FINITE(v->u.c.im)) {
+            return -1;
+        }
         fmt_real(c, re, v->u.c.re);
         fmt_real(c, im, v->u.c.im);
         sprintf(buf, "(%s,%s)", re, im);

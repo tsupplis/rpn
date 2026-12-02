@@ -23,7 +23,7 @@ rpn_free(c);
 | `alloc(user, size)` | yes | all storage; return `NULL` on failure |
 | `release(user, ptr)` | yes | freeing what `alloc` returned |
 | `out(user, text)` | no | commands that print (`view`) |
-| `error(user, code, message)` | no | once per failed `rpn_exec`, e.g. `stack underflow (swap)` |
+| `error(user, code, message)` | no | once per failed execution or unfinished source at `rpn_end_input`, e.g. `stack underflow (swap)` |
 
 ## Functions
 
@@ -31,13 +31,15 @@ rpn_free(c);
 |---|---|
 | `rpn_new(env)` / `rpn_free(c)` | create / destroy (`NULL` is allowed for free) |
 | `rpn_exec(c, text)` | run any number of lines; stops at the first error and returns its code |
-| `rpn_last_error(c)` / `rpn_last_error_message(c)` | code and message of the last `rpn_exec` |
+| `rpn_last_error(c)` / `rpn_last_error_message(c)` | last execution status, also updated when `rpn_end_input` reports an unfinished source |
 | `rpn_strerror(code)` | static description of a code |
 | `rpn_depth(c)` | number of values on the stack |
 | `rpn_peek(c, level, &v)` | read level `level` (0 = top) without changing the stack |
 | `rpn_push(c, &v)` | push a value |
 | `rpn_set_stack_max(c, n)` / `rpn_stack_max(c)` | stack limit (default `RPN_DEFAULT_STACK_MAX`) |
 | `rpn_in_program(c)` | 1 while a block or a `{ group }` is open (a front end should not echo) |
+| `rpn_end_input(c)` | finish a source after its last chunk. An unfinished group or definition is discarded and reported through the error hook |
+| `rpn_host_command(c)` | classify a front-end command after its preceding atoms have run. The result directs the host to execute, skip, feed group data, or diagnose a command in a stored body |
 | `rpn_value_int` / `_real` / `_complex` | value constructors |
 | `rpn_format(c, &v, buf, size)` | text of a value, following the display mode; `buf` needs `RPN_FORMAT_MAX` bytes |
 | `rpn_parse_number(token, &v)` | 1 number, 0 not a number, -1 not representable |
@@ -64,7 +66,7 @@ rpn_free(c);
 
 ## Error codes
 
-`RPN_OK` is 0. A failing `rpn_exec` leaves the stack unchanged.
+`RPN_OK` is 0. Operations completed before an error keep their effects, including operations inside a called program. The failing primitive preserves its operands.
 
 | Code | Meaning |
 |---|---|

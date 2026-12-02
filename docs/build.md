@@ -39,8 +39,9 @@ The Makefile works with GNU make and BSD make (no `%` rules, no wildcards).
 | paths | `aztec43_acc` only accepts paths below the current directory |
 | librarian | needs an existing empty file and `-a+`; modules go in dependency order (single pass) |
 | command line | DOS limits it to 127 characters, so the library is built in three librarian calls |
-| `int` | 32 bits |
+| integer widths | `int` and `size_t` are 16 bits, `long` is 32 bits |
 | overflow | reals saturate to `1.79e308` (`RPN_BIG` in `compat.h`) instead of infinity |
+| underflow | the patched Aztec software binary64 runtime preserves subnormals through arithmetic, storage and parsing; `tests/cases/subnorm.rpn` checks the scale-back and smallest-value cases. `strtod` may return a nonzero subnormal with `ERANGE`. This requires the updated runtime patch; the previously observed PCE 8087 multiplication issue is separate |
 | const pointers | compare with `!ptr`, not `== NULL` (otherwise warning 60) |
 | 64 KB data segment | about 1024 values fit on the stack (a value is 18 bytes) |
 | `long` parameters | write `0L` / `1L` |

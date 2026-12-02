@@ -230,7 +230,7 @@ static int store_counter(rpn_ctx_t *c, const rpn_value_t *old, long ccc,
     if (old->tag == RPN_T_INT) {
         nv = rpn_value_int(ccc);
     } else {
-        nv = rpn_value_real((negative || ccc < 0) ? (double)ccc - frac
+        nv = rpn_value_real((ccc < 0 || (ccc == 0 && negative)) ? (double)ccc - frac
                                                   : (double)ccc + frac);
     }
     return rpn_var_set(c, c->arg, &nv);

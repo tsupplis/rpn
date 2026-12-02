@@ -97,6 +97,8 @@ struct rpn_ctx_t {
     size_t nsyms;
     size_t scap;
     int prog_mode;        /* 1 while a program block is being entered    */
+    size_t block_start;   /* program and symbol counts before this block */
+    size_t block_syms;
     const struct rpn_cmd_t *gcmd;      /* command whose { group } is open  */
     int gphase;           /* 0: expecting "{"   1: inside the group      */
     int gcount;           /* items read so far in the group              */
@@ -105,6 +107,7 @@ struct rpn_ctx_t {
     char arg[RPN_MAX_TOKEN + 1];       /* item of the group just read      */
     int skip;             /* a test failed: skip the next command        */
     int skip_grp;         /* the group being read belongs to a skipped command */
+    size_t skip_depth;    /* unmatched braces in a skipped definition    */
     long argn;            /* the item of a CMD_ARG_FLAG group            */
     int running;          /* a program is running                        */
     int halt;             /* set by return/stop to end the run           */

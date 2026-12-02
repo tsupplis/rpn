@@ -41,6 +41,7 @@
  * Exit status: 0 success, 1 at least one line failed, 2 usage or I/O error.
  */
 #include <ctype.h>
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -54,7 +55,7 @@
 typedef struct cli_t {
     rpn_ctx_t *calc;
     int quiet;
-    int lineno;
+    unsigned long lineno;
     int errors;
     int done;            /* set by exit / quit                          */
     int code;            /* exit status requested by exit               */
@@ -90,9 +91,9 @@ static void env_out(void *user, const char *text)
 
 static void report(cli_t *cli, const char *msg)
 {
-    cli->errors++;
+    cli->errors = 1;
     fflush(stdout);
-    fprintf(stderr, "rpn: line %d: %s\n", cli->lineno, msg);
+    fprintf(stderr, "rpn: line %lu: %s\n", cli->lineno, msg);
 }
 
 static void env_error(void *user, int code, const char *message)
@@ -118,7 +119,7 @@ static void print_level(rpn_ctx_t *c, size_t level)
 }
 
 /* Prints levels a..b in the given direction, skipping levels too deep. */
-static void print_range(rpn_ctx_t *c, size_t a, size_t b)
+static void print_range(rpn_ctx_t *c, unsigned long a, unsigned long b)
 {
     size_t depth = rpn_depth(c);
     size_t i;
@@ -130,12 +131,15 @@ static void print_range(rpn_ctx_t *c, size_t a, size_t b)
         if (b > depth - 1) {
             b = depth - 1;
         }
-        for (i = a; i <= b; i++) {
+        if (a > b) {
+            return;
+        }
+        for (i = (size_t)a; i <= b; i++) {
             print_level(c, i);
         }
         return;
     }
-    i = (a > depth - 1) ? depth - 1 : a;
+    i = (a > depth - 1) ? depth - 1 : (size_t)a;
     if (b > i) {
         return;
     }
@@ -205,8 +209,8 @@ static void classify(parg_t *a, const char *tok, const char *end)
     }
 }
 
-/* Executes one logical line, handling the p pseudo-operator. */
-static void run_line(cli_t *cli, const char *line)
+/* Returns whether the logical line contained any tokens. */
+static int run_line(cli_t *cli, const char *line)
 {
     char tok[RPN_MAX_TOKEN + 1];
     parg_t a1, a2;
@@ -215,6 +219,7 @@ static void run_line(cli_t *cli, const char *line)
     const char *argstart;
     long lo, hi;
     int all, r, ntok = 0, printed = 0, failed = 0;
+    int action;
     int was_prog = rpn_in_program(cli->calc);
     rpn_value_t top;
     char buf[RPN_FORMAT_MAX];
@@ -229,29 +234,20 @@ static void run_line(cli_t *cli, const char *line)
             break;
         }
         ntok++;
-        if (r == 1 && (strcmp(tok, "exit") == 0 ||
+        if (r == 1 && (strcmp(tok, "p") == 0 || strcmp(tok, "exit") == 0 ||
                        strcmp(tok, "quit") == 0)) {
-            if (exec_range(cli, seg, p - strlen(tok)) != RPN_OK) {
-                failed = 1;
-                break;
-            }
-            if (tok[0] == 'q' || do_exit(cli)) {
-                cli->done = 1;
-            }
-            return;
-        }
-        if (r == 1 && strcmp(tok, "p") == 0) {
+            int print = tok[0] == 'p';
             all = 0;
             lo = hi = 0;
-            argstart = p - 1;
-            if (a1.kind == 1) {
+            argstart = p - strlen(tok);
+            if (print && a1.kind == 1) {
                 all = 1;
                 argstart = a1.start;
-            } else if (a1.kind == 2 && a2.kind == 2) {
+            } else if (print && a1.kind == 2 && a2.kind == 2) {
                 lo = a2.val;
                 hi = a1.val;
                 argstart = a2.start;
-            } else if (a1.kind == 2) {
+            } else if (print && a1.kind == 2) {
                 lo = hi = a1.val;
                 argstart = a1.start;
             }
@@ -259,22 +255,36 @@ static void run_line(cli_t *cli, const char *line)
                 failed = 1;
                 break;
             }
-            if (rpn_in_program(cli->calc)) {
-                report(cli, "p cannot be stored in a program");
+            action = rpn_host_command(cli->calc);
+            if (action == RPN_HOST_GROUP) {
+                if (exec_range(cli, argstart, p) != RPN_OK) {
+                    failed = 1;
+                    break;
+                }
+            } else if (action == RPN_HOST_BLOCK) {
+                report(cli, print ? "p cannot be stored in a program" :
+                                    "exit and quit cannot be stored in a program");
                 failed = 1;
                 break;
+            } else if (action == RPN_HOST_RUN) {
+                if (!print) {
+                    if (tok[0] == 'q' || do_exit(cli)) {
+                        cli->done = 1;
+                    }
+                    return 1;
+                }
+                if (lo < 0 || hi < 0) {
+                    report(cli, "bad argument for p (levels start at 0)");
+                    failed = 1;
+                    break;
+                }
+                if (all) {
+                    print_range(cli->calc, 0UL, (unsigned long)rpn_depth(cli->calc));
+                } else {
+                    print_range(cli->calc, (unsigned long)lo, (unsigned long)hi);
+                }
+                printed = 1;
             }
-            if (lo < 0 || hi < 0) {
-                report(cli, "bad argument for p (levels start at 0)");
-                failed = 1;
-                break;
-            }
-            if (all) {
-                print_range(cli->calc, 0, rpn_depth(cli->calc));
-            } else {
-                print_range(cli->calc, (size_t)lo, (size_t)hi);
-            }
-            printed = 1;
             seg = p;
             a1.kind = a2.kind = 0;
             continue;
@@ -299,6 +309,7 @@ static void run_line(cli_t *cli, const char *line)
         }
         puts(buf);
     }
+    return ntok != 0;
 }
 
 /* ---- line assembly ------------------------------------------------ */
@@ -310,32 +321,28 @@ static void run_line(cli_t *cli, const char *line)
  * (0x1A, the CP/M and DOS end-of-file mark) ends the input.
  * Returns 0 at end of input.
  */
-static int read_line(FILE *f, char *buf, int *toolong)
+static int read_line(FILE *f, char *buf, int *toolong, int *ended)
 {
     int ch;
-    size_t total = 0;
     size_t n = 0;
-    int any = 0;
 
     while ((ch = getc(f)) != EOF && ch != 0x1A && ch != '\n') {
-        any = 1;
         if (ch == '\0') {
             ch = ' ';
         }
         if (n < READ_CAP) {
             buf[n++] = (char)ch;
         }
-        total++;
     }
-    if ((ch == EOF || ch == 0x1A) && !any) {
+    *ended = ch == EOF || ch == 0x1A;
+    if (*ended && (n == 0 || ferror(f))) {
         return 0;
     }
-    if (total > 0 && total <= READ_CAP && buf[n - 1] == '\r') {
-        total--;
+    if (n > 0 && buf[n - 1] == '\r') {
         n--;
     }
     buf[n] = '\0';
-    *toolong = total > LINE_LIMIT;
+    *toolong = n > LINE_LIMIT;
     return 1;
 }
 
@@ -362,7 +369,7 @@ static int cont_mark(const char *line)
     return (int)(end - 1);
 }
 
-static void process(cli_t *cli, FILE *f)
+static int process(cli_t *cli, FILE *f)
 {
     char line[READ_CAP + 1];
     char acc[JOINED_LIMIT + 1];
@@ -371,9 +378,11 @@ static void process(cli_t *cli, FILE *f)
     int pending = 0;
     int continued;
     int mark;
-    int toolong;
+    int toolong, ended = 0;
+    unsigned long last_token_line = 0;
 
-    while (!cli->done && read_line(f, line, &toolong)) {
+    cli->lineno = 0;
+    while (!cli->done && !ended && read_line(f, line, &toolong, &ended)) {
         cli->lineno++;
         if (toolong) {
             report(cli, "line longer than 256 characters");
@@ -399,11 +408,22 @@ static void process(cli_t *cli, FILE *f)
         }
         pending = 0;
         acc_len = 0;
-        run_line(cli, acc);
+        if (run_line(cli, acc)) {
+            last_token_line = cli->lineno;
+        }
     }
     if (pending && !cli->done) {
         report(cli, "input ended inside a continued line (discarded)");
     }
+    if (ferror(f)) {
+        report(cli, "input read error");
+        return 2;
+    }
+    /* Attribute an unfinished construct to its last token, even when a
+     * text stream supplies trailing whitespace or padded records. */
+    cli->lineno = last_token_line;
+    rpn_end_input(cli->calc);
+    return 0;
 }
 
 /* ---- main --------------------------------------------------------- */
@@ -431,12 +451,12 @@ static int opt_of(const char *a)
     return 0;
 }
 
-/* Runs a file; silent turns the echo off for it.  Returns 0, or -1 if the
- * file cannot be opened. */
+/* Runs a file; silent turns the echo off for it.  Returns zero on success. */
 static int run_file(cli_t *cli, const char *name, int silent)
 {
     FILE *f = fopen(name, "r");
     int saved = cli->quiet;
+    int status;
 
     if (f == NULL) {
         fprintf(stderr, "rpn: cannot open '%s'\n", name);
@@ -445,11 +465,10 @@ static int run_file(cli_t *cli, const char *name, int silent)
     if (silent) {
         cli->quiet = 1;
     }
-    cli->lineno = 0;
-    process(cli, f);
+    status = process(cli, f);
     cli->quiet = saved;
     fclose(f);
-    return 0;
+    return status;
 }
 
 int main(int argc, char **argv)
@@ -478,8 +497,10 @@ int main(int argc, char **argv)
                 usage(stderr);
                 return 2;
             }
+            errno = 0;
             max = strtol(argv[i], &end, 10);
-            if (*argv[i] == '\0' || *end != '\0' || max < 1) {
+            if (*argv[i] == '\0' || *end != '\0' || max < 1 ||
+                errno == ERANGE || (unsigned long)max != (size_t)max) {
                 fprintf(stderr, "rpn: bad stack size '%s'\n", argv[i]);
                 return 2;
             }
@@ -526,7 +547,7 @@ int main(int argc, char **argv)
                 stop = 1;
             }
         } else if (strcmp(argv[i], "-") == 0) {
-            process(&cli, stdin);
+            status = process(&cli, stdin);
             ran = 1;
         } else {
             if (run_file(&cli, argv[i], 0) != 0) {
@@ -536,7 +557,7 @@ int main(int argc, char **argv)
         }
     }
     if (status == 0 && !stop && !ran && !cli.done) {
-        process(&cli, stdin);
+        status = process(&cli, stdin);
     }
     fflush(stdout);
     rpn_free(cli.calc);

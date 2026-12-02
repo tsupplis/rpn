@@ -31,7 +31,7 @@
  *
  * Program memory is a sequence of NUL-terminated tokens, always in their
  * canonical spelling (aliases are expanded as they are stored).  A program
- * block stores its body, followed by a "return"; a function is stored as
+ * block stores its body, followed by "}"; a function is stored as
  * "function { name body }" and found by scanning the memory, like labels.
  * A run is a flat loop over the tokens; calls use a separate frame stack,
  * so C recursion stays shallow (important on small machines).
@@ -181,6 +181,43 @@ void rpn_abort(rpn_ctx_t *c)
     c->gcount = 0;
     c->skip = 0;
     c->skip_grp = 0;
+    c->skip_depth = 0;
+}
+
+int rpn_end_input(rpn_ctx_t *c)
+{
+    int block;
+
+    if (!c) {
+        return RPN_E_BAD_ARG;
+    }
+    if (!rpn_in_program(c)) {
+        return RPN_OK;
+    }
+    block = c->prog_mode;
+    rpn_abort(c);
+    if (block) {
+        c->prog_len = c->block_start;
+        c->nsyms = c->block_syms;
+        c->prog_mode = c->def_func = 0;
+    }
+    return rpn_fail(c, RPN_E_PROGRAM, block ? "unfinished block" :
+                                             "unfinished group");
+}
+
+int rpn_host_command(rpn_ctx_t *c)
+{
+    if (c->gcmd) {
+        return RPN_HOST_GROUP;
+    }
+    if (c->prog_mode) {
+        return RPN_HOST_BLOCK;
+    }
+    if (c->skip) {
+        c->skip = 0;
+        return RPN_HOST_SKIP;
+    }
+    return RPN_HOST_RUN;
 }
 
 /* ---- groups ----------------------------------------------------------------- */
@@ -255,6 +292,22 @@ static int group_token(rpn_ctx_t *c, const char *tok)
     size_t off, keep;
     int rc;
 
+    /* A skipped definition consumes a balanced block without publishing
+     * symbols or reserving program memory. Groups in its body nest. */
+    if (c->skip_grp && (cmd->flags & (CMD_BLOCK | CMD_FUNC_DEF))) {
+        if (strcmp(tok, "{") == 0) {
+            if (c->skip_depth == (size_t)-1) {
+                return group_fail(c, RPN_E_BAD_ARG, cmd, tok);
+            }
+            c->skip_depth++;
+        } else if (c->skip_depth == 0) {
+            return group_fail(c, RPN_E_BAD_ARG, cmd, tok);
+        } else if (strcmp(tok, "}") == 0 && --c->skip_depth == 0) {
+            c->gcmd = NULL;
+            c->skip_grp = 0;
+        }
+        return RPN_OK;
+    }
     if (c->gphase == 0) {
         if (strcmp(tok, "{") != 0) {
             return group_fail(c, RPN_E_BAD_ARG, cmd, tok);
@@ -361,7 +414,7 @@ static int enter_token(rpn_ctx_t *c, const char *tok)
     int rc;
 
     if (strcmp(tok, "}") == 0) {                   /* end of the block     */
-        rc = store_tokens(c, c->def_func ? "}" : "return", NULL);
+        rc = store_tokens(c, "}", NULL);
         if (rc != RPN_OK) {
             return rpn_fail(c, rc, tok);
         }
@@ -498,7 +551,7 @@ static int dispatch(rpn_ctx_t *c, const char *tok)
         if (!c->running) {
             return rpn_fail(c, RPN_E_PROGRAM, tok);
         }
-        c->skip = 0;                    /* the end of a function returns */
+        c->skip = 0;                    /* the end of any block returns */
         return do_return(c);
     }
     if (strcmp(tok, "{") == 0) {
@@ -520,6 +573,10 @@ static int dispatch(rpn_ctx_t *c, const char *tok)
         if (cmd->flags & CMD_ARGMASK) {
             if (c->running && (cmd->flags & (CMD_BLOCK | CMD_FUNC_DEF))) {
                 return rpn_fail(c, RPN_E_PROGRAM, tok);
+            }
+            if (cmd->flags & (CMD_BLOCK | CMD_FUNC_DEF)) {
+                c->block_start = c->prog_len;
+                c->block_syms = c->nsyms;
             }
             c->gcmd = cmd;
             c->gphase = 0;
@@ -734,14 +791,14 @@ static int c_clearprogram(rpn_ctx_t *c)
 }
 
 /* Pops a positive int and returns it in *n. */
-static int pop_limit(rpn_ctx_t *c, unsigned long *n)
+static int pop_limit(rpn_ctx_t *c, unsigned long max, unsigned long *n)
 {
     const rpn_value_t *x = &STK_AT(c, 0);
 
     if (x->tag != RPN_T_INT) {
         return RPN_E_TYPE;
     }
-    if (x->u.i < 1) {
+    if (x->u.i < 1 || (unsigned long)x->u.i > max) {
         return RPN_E_DOMAIN;
     }
     *n = (unsigned long)x->u.i;
@@ -752,7 +809,7 @@ static int pop_limit(rpn_ctx_t *c, unsigned long *n)
 static int c_steplimit(rpn_ctx_t *c)
 {
     unsigned long n;
-    int rc = pop_limit(c, &n);
+    int rc = pop_limit(c, ULONG_MAX, &n);
 
     if (rc == RPN_OK) {
         c->max_steps = n;
@@ -763,7 +820,7 @@ static int c_steplimit(rpn_ctx_t *c)
 static int c_calllimit(rpn_ctx_t *c)
 {
     unsigned long n;
-    int rc = pop_limit(c, &n);
+    int rc = pop_limit(c, (unsigned long)((size_t)-1), &n);
 
     if (rc == RPN_OK) {
         c->max_calls = (size_t)n;
@@ -775,11 +832,8 @@ static int c_calllimit(rpn_ctx_t *c)
 
 /*
  * "list" prints the stored programs and functions through env.out, in
- * canonical spelling, as source that can be saved and run again.  Global
- * code (programs are stored without their header) is written as one
- * program { } block: program memory is flat, so this is equivalent, and
- * listing a reloaded listing gives the same text.  The implicit return
- * that ends a program is left out; loading adds it back.
+ * canonical spelling, as source that can be saved and run again.
+ * Each block retains its own boundary even when two programs are adjacent.
  */
 #define LIST_WIDTH 72
 
@@ -831,11 +885,8 @@ static int ends_line(const char *cmd)
            strcmp(cmd, "execute") == 0 || strcmp(cmd, "local") == 0;
 }
 
-/*
- * Writes the tokens from *o up to limit.  With stop_at_close the walk ends
- * after the "}" that closes the function body.
- */
-static void lst_tokens(list_t *l, size_t *o, size_t limit, int stop_at_close)
+/* Writes a block body up to its closing brace, respecting argument groups. */
+static void lst_tokens(list_t *l, size_t *o)
 {
     const rpn_ctx_t *c = l->c;
     const char *tok;
@@ -844,10 +895,10 @@ static void lst_tokens(list_t *l, size_t *o, size_t limit, int stop_at_close)
     int depth = 0;
 
     l->indent = 2;
-    while (*o < limit) {
+    while (*o < c->prog_len) {
         tok = c->prog + *o;
         *o += strlen(tok) + 1;
-        if (stop_at_close && depth == 0 && strcmp(tok, "}") == 0) {
+        if (depth == 0 && strcmp(tok, "}") == 0) {
             return;
         }
         if (strcmp(tok, "{") == 0) {
@@ -872,40 +923,22 @@ static void lst_tokens(list_t *l, size_t *o, size_t limit, int stop_at_close)
     }
 }
 
-static void lst_function(list_t *l, size_t *o)
+static void lst_block(list_t *l, size_t *o)
 {
     const rpn_ctx_t *c = l->c;
     char head[RPN_MAX_TOKEN + 16];
     const char *name;
 
-    *o += strlen(c->prog + *o) + 1;                     /* function */
-    *o += strlen(c->prog + *o) + 1;                     /* {        */
-    name = c->prog + *o;
-    *o += strlen(name) + 1;
-    sprintf(head, "function { %s", name);
-    lst_line(l, head, 0);
-    lst_tokens(l, o, c->prog_len, 1);
-    lst_flush(l);
-    lst_line(l, "}", 0);
-}
-
-static void lst_global(list_t *l, size_t *o)
-{
-    const rpn_ctx_t *c = l->c;
-    size_t start = *o;
-    size_t last = start;
-    size_t end;
-
-    while (*o < c->prog_len && strcmp(c->prog + *o, "function") != 0) {
-        last = *o;
-        *o += strlen(c->prog + *o) + 1;
+    if (strcmp(c->prog + *o, "function") == 0) {
+        *o += sizeof "function" + sizeof "{";
+        name = c->prog + *o;
+        *o += strlen(name) + 1;
+        sprintf(head, "function { %s", name);
+        lst_line(l, head, 0);
+    } else {
+        lst_line(l, "program {", 0);
     }
-    end = (strcmp(c->prog + last, "return") == 0) ? last : *o;
-    if (end == start) {
-        return;
-    }
-    lst_line(l, "program {", 0);
-    lst_tokens(l, &start, end, 0);
+    lst_tokens(l, o);
     lst_flush(l);
     lst_line(l, "}", 0);
 }
@@ -922,11 +955,7 @@ static int c_list(rpn_ctx_t *c)
     l.len = 0;
     l.indent = 0;
     while (o < c->prog_len) {
-        if (strcmp(c->prog + o, "function") == 0) {
-            lst_function(&l, &o);
-        } else {
-            lst_global(&l, &o);
-        }
+        lst_block(&l, &o);
     }
     return RPN_OK;
 }

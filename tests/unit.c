@@ -5,6 +5,7 @@
  * output and the errors reported, and checks that nothing leaks.  Every
  * public error code is triggered at least once (see test_error_coverage).
  */
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -1470,6 +1471,8 @@ static void test_loop_counters(void)
     CHECK(evals_real("0.00502 store { k } isg { k } k", 2.00502));
     /* decrement: 5.00001 counts 5 down to 0 */
     CHECK(evals_real("5.00001 store { k } dse { k } k", 4.00001));
+    CHECK(evals_real("-0.00301 store { k } isg { k } isg { k } k", 2.00301));
+    CHECK(evals_real("1.00302 store { k } dse { k } 99 k", -1.00302));
     CHECK(fails_with("dse { zz }", RPN_E_UNDEFINED, 0));
     CHECK(fails_with("isg { zz }", RPN_E_UNDEFINED, 0));
     CHECK(fails_with("(1,2) store { c } dse { c }", RPN_E_TYPE, 0));
@@ -1515,9 +1518,11 @@ static void test_phase3_alloc_failures(void)
             if (rc == RPN_E_NOMEM) {
                 saw_nomem = 1;
                 CHECK(m.last_code == RPN_E_NOMEM);
-                /* still usable afterwards */
-                CHECK(run(c, "clear 1 2 +") == RPN_OK ||
-                      m.fail_at > 0);
+                if (rpn_in_program(c)) {
+                    CHECK(rpn_end_input(c) == RPN_E_PROGRAM);
+                }
+                CHECK(run(c, "clear 1 2 +") == RPN_OK);
+                CHECK(rpn_depth(c) == 1 && top_is_int(c, 3));
             } else {
                 CHECK(rc == RPN_OK || rc == RPN_E_CALL_DEPTH);
             }
@@ -1746,8 +1751,88 @@ static void test_phase4_alloc_failures(void)
     }
 }
 
+/* Public parser APIs must enforce their own buffer boundaries. */
+static void test_parser_bounds(void)
+{
+    char text[160], buf[2];
+    const char *p;
+    rpn_value_t v;
+
+    text[0] = '(';
+    memset(text + 1, '1', 100);
+    strcpy(text + 101, ",0)");
+    CHECK(rpn_parse_number(text, &v) == -1);
+    strcpy(text, "(0,");
+    memset(text + 3, '1', 100);
+    strcpy(text + 103, ")");
+    CHECK(rpn_parse_number(text, &v) == -1);
+    /* Exactly 64 component characters fit, including leading zeroes. */
+    text[0] = '(';
+    memset(text + 1, '0', 64);
+    strcpy(text + 65, ",1)");
+    CHECK(rpn_parse_number(text, &v) == 1 && v.u.c.re == 0.0 && v.u.c.im == 1.0);
+    strcpy(text, "(1,");
+    memset(text + 3, '0', 64);
+    strcpy(text + 67, ")");
+    CHECK(rpn_parse_number(text, &v) == 1 && v.u.c.im == 0.0);
+    text[67] = '0'; strcpy(text + 68, ")");
+    CHECK(rpn_parse_number(text, &v) == -1);
+
+    p = "{}";
+    buf[0] = 'x'; buf[1] = 'z';
+    CHECK(rpn_next_token(&p, buf, 0) == -1 && buf[0] == 'x' && *p == '{');
+    CHECK(rpn_next_token(&p, buf, 1) == -1 && buf[0] == 0 && buf[1] == 'z');
+    CHECK(rpn_next_token(&p, buf, 1) == -1 && buf[1] == 'z' && *p == 0);
+    p = "{}";
+    CHECK(rpn_next_token(&p, buf, sizeof buf) == 1 && strcmp(buf, "{") == 0);
+    CHECK(rpn_next_token(&p, buf, sizeof buf) == 1 && strcmp(buf, "}") == 0);
+    p = "a";
+    CHECK(rpn_next_token(&p, buf, 0) == -1 && *p == 'a');
+    CHECK(rpn_next_token(&p, buf, 1) == -1 && buf[0] == 0 && *p == 0);
+    CHECK(rpn_next_token(&p, buf, 0) == -1);
+    CHECK(rpn_next_token(&p, buf, 1) == 0 && buf[0] == 0);
+}
+
+static void test_block_boundaries(void)
+{
+    mock_t m;
+    rpn_ctx_t *c = make(&m);
+
+    CHECK(evals_int("program { label { a } 1 x=0? } "
+                    "program { label { b } 99 } execute { a }", 1));
+    CHECK(evals_int("program { label { a } 1 x=0? return 7 } execute { a }", 7));
+    CHECK(evals_int("1 x=0? program { label { a } 99 } "
+                    "program { label { a } 7 } execute { a }", 7));
+    CHECK(run(c, "function { keep 3 } function { half label { hidden } store {") == RPN_OK);
+    CHECK(rpn_end_input(c) == RPN_E_PROGRAM && !rpn_in_program(c));
+    CHECK(run(c, "keep") == RPN_OK && top_is_int(c, 3));
+    CHECK(run(c, "half") == RPN_E_UNKNOWN_CMD);
+    CHECK(run(c, "goto { hidden }") == RPN_E_UNDEFINED);
+    CHECK(run(c, "function { half 4 } half") == RPN_OK && top_is_int(c, 4));
+    CHECK(rpn_end_input(c) == RPN_OK);
+    rpn_free(c);
+    CHECK(m.allocs == m.frees);
+}
+
+static void test_numeric_extremes(void)
+{
+    CHECK(evals_real("1e308 ln1p", log(1e308)));
+    CHECK(evals_real("704 expm1 1e305 /", exp(704.0) / 1e305));
+    CHECK(evals_real("1e308 100 percent 1e308 /", 1.0));
+    CHECK(evals_real("100 1e308 percent 1e308 /", 1.0));
+    CHECK(evals_cx("(1e308,0) sqrt 1e154 /", 1.0, 0.0));
+    CHECK(evals_cx("(0,-2) asinh", 1.3169578969248166, -1.5707963267948966));
+    CHECK(evals_cx("(1e308,1e308) dup /", 1.0, 0.0));
+    CHECK(evals_cx("(1e308,1e308) inv 1e308 *", 0.5, -0.5));
+    CHECK(evals_exact("(1e308,5e-324) 1 / im", strtod("5e-324", NULL)));
+    CHECK(shows("0 eng 5e-324", "5e-324"));
+}
+
 int main(void)
 {
+    test_block_boundaries();
+    test_numeric_extremes();
+    test_parser_bounds();
     test_lexer();
     test_numbers();
     test_format();

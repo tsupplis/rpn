@@ -149,24 +149,40 @@ int cx_mul(cx_t *r, const cx_t *a, const cx_t *b)
     return cx_check(r);
 }
 
-/* Smith's algorithm: no overflow in the intermediate products. */
+/* Scale a numerator sum only when its two terms can overflow together.
+ * The other component may be subnormal and needs its full precision. */
+static double div_sum(double x, double y, double d, double scale)
+{
+    if ((x < 0.0) == (y < 0.0) && fabs(x) >= RPN_BIG - fabs(y)) {
+        return ((x * 0.5 + y * 0.5) / d) * (2.0 * scale);
+    }
+    return ((x + y) / d) * scale;
+}
+
+/* Smith's ratio algorithm, with a scaled denominator for large divisors. */
 int cx_div(cx_t *r, const cx_t *a, const cx_t *b)
 {
-    double q, d, re, im;
+    double q, d, re, im, scale = 1.0;
+    double ar = a->re, ai = a->im, br = b->re, bi = b->im;
 
     if (b->re == 0.0 && b->im == 0.0) {
         return RPN_E_DIV_ZERO;
     }
-    if (fabs(b->re) >= fabs(b->im)) {
-        q = b->im / b->re;
-        d = b->re + b->im * q;
-        re = (a->re + a->im * q) / d;
-        im = (a->im - a->re * q) / d;
+    if (fabs(br) >= RPN_BIG / 2 || fabs(bi) >= RPN_BIG / 2) {
+        br *= 0.5;
+        bi *= 0.5;
+        scale = 0.5;
+    }
+    if (fabs(br) >= fabs(bi)) {
+        q = bi / br;
+        d = br + bi * q;
+        re = div_sum(ar, ai * q, d, scale);
+        im = div_sum(ai, -ar * q, d, scale);
     } else {
-        q = b->re / b->im;
-        d = b->re * q + b->im;
-        re = (a->re * q + a->im) / d;
-        im = (a->im * q - a->re) / d;
+        q = br / bi;
+        d = br * q + bi;
+        re = div_sum(ar * q, ai, d, scale);
+        im = div_sum(ai * q, -ar, d, scale);
     }
     cx_set(r, re, im);
     return cx_check(r);
@@ -201,17 +217,18 @@ int cx_sqrt(cx_t *r, const cx_t *z)
 {
     double m, t, re, im;
 
-    m = cx_abs(z);
+    m = fabs(z->re) >= fabs(z->im) ? fabs(z->re) : fabs(z->im);
     if (m == 0.0) {
         cx_set(r, 0.0, 0.0);
         return RPN_OK;
     }
+    /* Normalize before summing, including at the subnormal end. */
+    re = fabs(z->re) / m;
+    t = sqrt(m) * sqrt((cx_hypot(re, z->im / m) + re) / 2.0);
     if (z->re >= 0.0) {
-        t = sqrt((m + z->re) / 2.0);
         re = t;
         im = z->im / (2.0 * t);
     } else {
-        t = sqrt((m - z->re) / 2.0);
         re = fabs(z->im) / (2.0 * t);
         im = (z->im >= 0.0) ? t : -t;
     }
@@ -334,6 +351,16 @@ int cx_asinh(cx_t *r, const cx_t *z)
     cx_t t, one, w;
     int rc;
 
+    if (z->re == 0.0) {
+        double y = z->im;
+
+        if (fabs(y) <= 1.0) {
+            cx_set(r, 0.0, asin(y));
+        } else {
+            cx_set(r, acosh_pos(fabs(y)), y < 0.0 ? -CX_HALF_PI : CX_HALF_PI);
+        }
+        return RPN_OK;
+    }
     if (z->re < 0.0) {
         cx_set(&w, -z->re, -z->im);
         rc = cx_asinh(r, &w);

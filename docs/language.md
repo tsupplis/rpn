@@ -187,8 +187,9 @@ function { hyp
 |---|---|
 | echo | after each line, the top of the stack is printed (nothing if empty, nothing while a program, function or group is open) |
 | `p` | `p` or `0 p` top; `n p` level `n`; `a b p` levels `a` to `b`; `* p` all levels. The numbers before `p` are consumed. Not allowed inside a program or function |
-| continuation | a line ending with `_` is joined to the next one. A physical line is at most 256 characters, a joined line 4096 |
-| `exit` `quit` | end the run; the exit status is the top of the stack, 0 to 255 |
+| continuation | a standalone final word `_` joins the next line. A physical line is at most 256 characters, a joined line 4096 |
+| end of source | EOF or Ctrl-Z ends the source. A final partial line runs. An unfinished continuation, group, or definition is diagnosed and discarded |
+| `exit` `quit` | top-level CLI commands. A false test skips the command. `exit` takes its status from the stack (0 to 255), and `quit` uses the normal success or error status |
 
 | Option | Effect |
 |---|---|

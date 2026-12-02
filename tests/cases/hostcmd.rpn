@@ -1,0 +1,12 @@
+1 x=0? quit 42
+1 x=0? exit 43
+1 x=0? 0 p 44
+1 x=0? function { hidden local { p } exit }
+function { hidden 45 }
+hidden
+7 store { exit }
+recall { exit }
+function { bad
+quit
+46 }
+bad

@@ -13,15 +13,21 @@
 /* Makes room for one more entry.  The stack is unchanged on failure. */
 static int grow(rpn_ctx_t *c)
 {
-    size_t ncap;
+    size_t ncap, limit = (size_t)-1 / sizeof(rpn_value_t);
     rpn_value_t *ns;
 
     if (c->depth < c->cap) {
         return RPN_OK;
     }
-    ncap = c->cap ? c->cap * 2 : 8;
-    if (ncap > c->max) {
-        ncap = c->max;
+    if (limit > c->max) {
+        limit = c->max;
+    }
+    if (c->depth >= limit) {
+        return RPN_E_NOMEM;
+    }
+    ncap = c->cap > limit / 2 ? limit : c->cap * 2;
+    if (ncap == 0) {
+        ncap = limit < 8 ? limit : 8;
     }
     ns = (rpn_value_t *)c->env.alloc(c->env.user, ncap * sizeof *ns);
     if (ns == NULL) {

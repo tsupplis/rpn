@@ -15,6 +15,10 @@ int rpn_next_token(const char **pp, char *buf, size_t bufsz)
     size_t n = 0;
     int too_long = 0;
 
+    if (bufsz == 0) {
+        return -1;
+    }
+
     for (;;) {
         while (*p != '\0' && isspace((unsigned char)*p)) {
             p++;
@@ -33,6 +37,11 @@ int rpn_next_token(const char **pp, char *buf, size_t bufsz)
         return 0;
     }
     if (*p == '{' || *p == '}') {
+        *pp = p + 1;
+        if (bufsz < 2) {
+            buf[0] = '\0';
+            return -1;
+        }
         buf[0] = *p;
         buf[1] = '\0';
         *pp = p + 1;

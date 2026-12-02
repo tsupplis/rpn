@@ -318,6 +318,7 @@ static int f_percent_calc(const rpn_value_t *y, const rpn_value_t *x,
                           rpn_value_t *o)
 {
     long prod;
+    double a, b;
 
     if (y->tag == RPN_T_COMPLEX || x->tag == RPN_T_COMPLEX) {
         return RPN_E_TYPE;
@@ -327,7 +328,14 @@ static int f_percent_calc(const rpn_value_t *y, const rpn_value_t *x,
         *o = rpn_value_int(prod / 100);
         return RPN_OK;
     }
-    return set_real(o, to_d(y) * to_d(x) / 100.0);
+    a = to_d(y);
+    b = to_d(x);
+    /* Scale the larger factor first when the product could overflow. */
+    if (fabs(b) > 1.0 && fabs(a) >= RPN_BIG / fabs(b)) {
+        return set_real(o, fabs(a) >= fabs(b) ? (a / 100.0) * b
+                                               : a * (b / 100.0));
+    }
+    return set_real(o, a * b / 100.0);
 }
 
 /* ---- unary operations -------------------------------------------- */

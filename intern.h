@@ -6,7 +6,13 @@
  * Modules:
  *   ctx.c     context lifetime, error reporting, rpn_exec()
  *   lexer.c   tokenizer
- *   value.c   value constructors, number parsing and formatting
+ *   value.c   value ownership, scalar constructors and parsing
+ *   format.c  bounded scalar and array formatting
+ *   array.c   immutable array construction and access
+ *   arrcmd.c  array construction and access commands
+ *   arrmath.c array arithmetic and matrix products
+ *   matrix.c  determinant, solve and inverse
+ *   vector.c  vector commands and arithmetic
  *   stack.c   stack storage, public stack API, stack commands
  *   arith.c   arithmetic commands
  *   complex.c complex arithmetic helpers
@@ -67,6 +73,17 @@ typedef struct sym_t {
     int kind;
 } sym_t;
 
+#if RPN_HAS_ARRAYS
+/* Published arrays are immutable except for the owner count. */
+typedef struct rpn_array_t {
+    rpn_ctx_t *owner;
+    unsigned long refs;
+    size_t rows, cols;    /* row-major, cols is always 1 for vectors     */
+    rpn_tag_t type;
+    double *data;         /* real values or interleaved real/imaginary pairs */
+} rpn_array_t;
+#endif
+
 /* The calculator state.  There is no state outside of it. */
 struct rpn_ctx_t {
     rpn_env_t env;
@@ -104,6 +121,16 @@ struct rpn_ctx_t {
     int gcount;           /* items read so far in the group              */
     size_t gstart;        /* where the command was stored (rollback)     */
     size_t gitems;        /* offset of the first item in prog            */
+#if RPN_HAS_ARRAYS
+    size_t array_max;     /* maximum elements per new array              */
+    int literal;          /* collecting a bracketed numeric literal       */
+    double *items;        /* unpublished literal data, execution only    */
+    rpn_tag_t itemtype;
+    size_t row_start;     /* item offset of the current matrix row        */
+    size_t row_width;     /* zero until the first row closes              */
+    size_t nitems;        /* element count, including when skipping      */
+    size_t itemcap;       /* allocated doubles                           */
+#endif
     char arg[RPN_MAX_TOKEN + 1];       /* item of the group just read      */
     int skip;             /* a test failed: skip the next command        */
     int skip_grp;         /* the group being read belongs to a skipped command */
@@ -137,13 +164,17 @@ typedef int (*rpn_handler_t)(rpn_ctx_t *c);
  * a { group }; the command and its group form one atom.  Whatever is not
  * written in a group comes from the stack.
  */
-#define CMD_LASTX 1      /* on success, LASTX receives the old top value */
+#define CMD_LASTX 1      /* arity >= 1; success saves the old top in LASTX */
 #define CMD_ARG_NAME 2   /* { name }: a variable                         */
 #define CMD_ARG_FLAG 4   /* { n }: a flag number                         */
 #define CMD_ARG_LABEL 8  /* { name }: a label                            */
 #define CMD_LIST 16      /* { name name ... }: handler reads them        */
 #define CMD_BLOCK 32     /* { body }: program, handled by the engine     */
 #define CMD_FUNC_DEF 64  /* { name body }: function, by the engine       */
+/* Only unary handlers that replace one scalar in place, read at most
+ * angle and strict, and return errors without side effects may map. */
+#define CMD_MAP 128
+#define CMD_UNARY (CMD_LASTX | CMD_MAP)
 #define CMD_ARGMASK (CMD_ARG_NAME | CMD_ARG_FLAG | CMD_ARG_LABEL | \
                      CMD_LIST | CMD_BLOCK | CMD_FUNC_DEF)
 #define RPN_MAX_FLAG 31
@@ -204,16 +235,34 @@ int rpn_valid_name(const rpn_ctx_t *c, const char *s);
  */
 int rpn_func_find(const rpn_ctx_t *c, const char *name, size_t *body);
 
+/* ---- value ownership (value.c) ----------------------------------- */
+
+/*
+ * Destinations must be initialized owners (integer zero is empty).
+ * Copy borrows src and acquires an independent owner. Move consumes src.
+ * Both replace dst and do nothing on self-assignment. Drop releases an
+ * owner. Moved-from and dropped values are empty and safe to drop again.
+ */
+void rpn_val_copy(rpn_value_t *dst, const rpn_value_t *src);
+void rpn_val_move(rpn_value_t *dst, rpn_value_t *src);
+void rpn_val_drop(rpn_value_t *v);
+
 /* ---- variables (vars.c) ------------------------------------------- */
 
-/* Lookup and set try the locals of the running function first. */
+/* Lookup borrows until the next binding change. Set copies a value
+ * supplied from outside the binding tables. Both try locals first. */
 const rpn_value_t *rpn_var_lookup(const rpn_ctx_t *c, const char *name);
 int rpn_var_set(rpn_ctx_t *c, const char *name, const rpn_value_t *v);
 
-/* Defines (or overwrites) a local in the current call frame. */
-int rpn_local_def(rpn_ctx_t *c, const char *name, const rpn_value_t *v);
+/* Move n stack values into the current frame on success only. Names
+ * are n distinct, consecutive NUL-terminated strings in program memory. */
+int rpn_locals_bind(rpn_ctx_t *c, const char *names, rpn_value_t *values,
+                    size_t n);
 
-/* y op x for op one of + - * / ; no stack change (arith.c). */
+/* Release bindings down to keep entries, retaining the table capacity. */
+void rpn_vars_drop(var_t *vars, size_t *count, size_t keep);
+
+/* Binary operations borrow inputs and produce one owner on success. */
 int rpn_binary_op(int op, const rpn_value_t *y, const rpn_value_t *x,
                   rpn_value_t *out);
 
@@ -223,14 +272,21 @@ int rpn_binary_op(int op, const rpn_value_t *y, const rpn_value_t *x,
  * Grows an array so it holds at least `need` elements of size `elem`
  * (`*cap` is its capacity, `used` the elements to keep).  Returns the new
  * array, or NULL if memory is exhausted (the old array is then intact).
+ * Relocation transfers ownership of all used entries without retaining.
  */
 void *rpn_grow(rpn_ctx_t *c, void *buf, size_t *cap, size_t elem,
                size_t need, size_t used);
 
 /* ---- stack helpers ---------------------------------------------- */
 
-/* Pushes with overflow check; may allocate. */
+/* Reserve space for extra slots without changing depth. May relocate. */
+int rpn_stk_reserve(rpn_ctx_t *c, size_t extra);
+
+/* Copies a borrow on success. v must survive stack relocation. */
 int rpn_stk_push(rpn_ctx_t *c, const rpn_value_t *v);
+
+/* Release the top n entries. The caller guarantees n <= depth. */
+void rpn_stk_drop(rpn_ctx_t *c, size_t n);
 
 /* Level 0 is the top.  The caller guarantees level < depth. */
 #define STK_AT(c, level) ((c)->stack[(c)->depth - 1 - (level)])
@@ -288,5 +344,37 @@ double rpn_to_d(const rpn_value_t *v);            /* int or real only     */
 void rpn_to_cx(const rpn_value_t *v, cx_t *z);    /* any number           */
 int rpn_ret_real(rpn_value_t *out, double r);     /* rejects NaN, inf     */
 int rpn_ret_cx(rpn_value_t *out, const cx_t *z);  /* rejects NaN, inf     */
+
+#if RPN_HAS_ARRAYS
+/* ---- array commands and arithmetic ---------------------------------- */
+
+extern const rpn_cmd_t rpn_array_cmds[];
+extern const rpn_cmd_t rpn_vector_cmds[];
+extern const rpn_cmd_t rpn_matrix_cmds[];
+
+/* Tag check only. Callers accepting host values also validate the handle. */
+int rpn_is_array(const rpn_value_t *v);
+
+/* The vector dot product conjugates the first operand. */
+int rpn_dot(const rpn_array_t *a, const rpn_array_t *b, rpn_value_t *out);
+
+/* At least one operand is an array. All arrays belong to one calculator. */
+int rpn_array_op(int op, const rpn_value_t *y, const rpn_value_t *x,
+                  rpn_value_t *out);
+/* Replace the top array only after every scalar invocation succeeds. */
+int rpn_array_map(rpn_ctx_t *c, rpn_handler_t fn);
+
+/* ---- array construction and access (array.c) --------------------- */
+
+/* Adopt a finished literal buffer on success, or allocate private storage
+ * when data is NULL. Only the builder may write an unpublished array. */
+int rpn_array_alloc(rpn_ctx_t *c, rpn_tag_t tag, size_t rows, size_t cols,
+                    rpn_tag_t type, double *data, rpn_value_t *out);
+/* Append a parsed number. The token engine advances the element count. */
+int rpn_array_append(rpn_ctx_t *c, const rpn_value_t *v);
+/* Flat row-major access requires i < rows * cols. */
+void rpn_array_get(const rpn_array_t *a, size_t i, cx_t *z);
+void rpn_array_put(rpn_array_t *a, size_t i, const cx_t *z);
+#endif
 
 #endif /* INTERN_H */

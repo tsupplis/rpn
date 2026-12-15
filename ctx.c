@@ -60,6 +60,9 @@ rpn_ctx_t *rpn_new(const rpn_env_t *env)
     memset(c, 0, sizeof *c);
     c->env = *env;
     c->max = RPN_DEFAULT_STACK_MAX;
+#if RPN_HAS_ARRAYS
+    c->array_max = RPN_DEFAULT_ARRAY_MAX;
+#endif
     c->angle = ANGLE_RAD;
     c->disp = DISP_ALL;
     c->digits = 12;
@@ -78,6 +81,11 @@ void rpn_free(rpn_ctx_t *c)
         return;
     }
     env = c->env;
+    rpn_abort(c);
+    rpn_stk_drop(c, c->depth);
+    rpn_vars_drop(c->vars, &c->nvars, 0);
+    rpn_vars_drop(c->locs, &c->nlocs, 0);
+    rpn_val_drop(&c->lastx);
     if (c->stack != NULL) {
         env.release(env.user, c->stack);
     }
@@ -149,20 +157,32 @@ int rpn_run_cmd(rpn_ctx_t *c, const rpn_cmd_t *cmd, const char *what)
     if (c->depth < cmd->arity) {
         return rpn_fail(c, RPN_E_STACK_UNDERFLOW, what);
     }
-    old_top = c->lastx;
-    if (cmd->arity > 0) {
-        old_top = STK_AT(c, 0);
+    /* The handler may release its operands before returning. */
+    if (cmd->flags & CMD_LASTX) {
+        old_top = rpn_value_int(0L);
+        rpn_val_copy(&old_top, &STK_AT(c, 0));
     }
     c->reported = 0;
-    rc = cmd->fn(c);
+#if RPN_HAS_ARRAYS
+    if ((cmd->flags & CMD_MAP) && rpn_is_array(&STK_AT(c, 0))) {
+        rc = rpn_array_map(c, cmd->fn);
+    } else
+#endif
+    {
+        rc = cmd->fn(c);
+    }
+    if (cmd->flags & CMD_LASTX) {
+        if (rc == RPN_OK) {
+            rpn_val_move(&c->lastx, &old_top);
+        } else {
+            rpn_val_drop(&old_top);
+        }
+    }
     if (rc != RPN_OK) {
         if (!c->reported) {
             rpn_fail(c, rc, what);
         }
         return rc;
-    }
-    if (cmd->flags & CMD_LASTX) {
-        c->lastx = old_top;
     }
     return RPN_OK;
 }

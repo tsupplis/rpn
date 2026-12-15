@@ -111,7 +111,7 @@ static void run_one(const char *text, size_t n)
     runs++;
 }
 
-static const char interesting[] = "{}_# \n\t(),-+.e0123456789abcxyz?<>=!*/";
+static const char interesting[] = "{}[]_# \n\t(),-+.e0123456789abcxyz?<>=!*/";
 
 /* Copies seed into out and applies a few random mutations. */
 static size_t mutate(const char *seed, size_t n, char *out)

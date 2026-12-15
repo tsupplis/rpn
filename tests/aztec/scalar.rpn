@@ -1,0 +1,22 @@
+[1]
+[[1]]
+vector
+matrix
+dot
+cross
+norm
+rows
+cols
+size
+at
+unpack
+clear 7 store { vector } vector
+function { dot 3 * }
+vector dot
+(3,4) abs
+clear 8 store { solve } solve
+function { inverse 2 / }
+solve inverse
+clear 4 store { det } det
+clear 6 store { identity } identity
+clear 9 store { transpose } transpose

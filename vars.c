@@ -55,24 +55,48 @@ static var_t *find_var(const rpn_ctx_t *c, const char *name)
     return NULL;
 }
 
-int rpn_local_def(rpn_ctx_t *c, const char *name, const rpn_value_t *val)
+void rpn_vars_drop(var_t *vars, size_t *count, size_t keep)
 {
-    var_t *l = find_local(c, name);
-    var_t *nl;
+    while (*count > keep) {
+        rpn_val_drop(&vars[--*count].v);
+    }
+}
 
-    if (l) {
-        l->v = *val;
-        return RPN_OK;
+int rpn_locals_bind(rpn_ctx_t *c, const char *names, rpn_value_t *values,
+                    size_t n)
+{
+    const char *name;
+    var_t *l;
+    size_t i, need = c->nlocs;
+
+    /* A later allocation failure must not expose a partial assignment.
+     * Rebinding existing names needs no extra space. */
+    if (n > c->locap - c->nlocs) {
+        name = names;
+        for (i = 0; i < n; i++) {
+            if (!find_local(c, name)) {
+                need++;
+            }
+            name += strlen(name) + 1;
+        }
+        l = (var_t *)rpn_grow(c, c->locs, &c->locap, sizeof(var_t),
+                              need, c->nlocs);
+        if (l == NULL) {
+            return RPN_E_NOMEM;
+        }
+        c->locs = l;
     }
-    nl = (var_t *)rpn_grow(c, c->locs, &c->locap, sizeof(var_t),
-                           c->nlocs + 1, c->nlocs);
-    if (nl == NULL) {
-        return RPN_E_NOMEM;
+    name = names;
+    for (i = 0; i < n; i++) {
+        l = find_local(c, name);
+        if (!l) {
+            l = &c->locs[c->nlocs++];
+            strcpy(l->name, name);
+            l->v = rpn_value_int(0L);
+        }
+        rpn_val_move(&l->v, &values[i]);
+        name += strlen(name) + 1;
     }
-    c->locs = nl;
-    l = &c->locs[c->nlocs++];
-    strcpy(l->name, name);
-    l->v = *val;
     return RPN_OK;
 }
 
@@ -89,7 +113,7 @@ int rpn_var_set(rpn_ctx_t *c, const char *name, const rpn_value_t *val)
     var_t *nv;
 
     if (v) {
-        v->v = *val;
+        rpn_val_copy(&v->v, val);
         return RPN_OK;
     }
     if (rpn_func_find(c, name, NULL)) {
@@ -103,7 +127,8 @@ int rpn_var_set(rpn_ctx_t *c, const char *name, const rpn_value_t *val)
     c->vars = nv;
     v = &c->vars[c->nvars];
     strcpy(v->name, name);
-    v->v = *val;
+    v->v = rpn_value_int(0L);
+    rpn_val_copy(&v->v, val);
     c->nvars++;
     return RPN_OK;
 }
@@ -115,7 +140,7 @@ static int c_store(rpn_ctx_t *c)
     int rc = rpn_var_set(c, c->arg, &STK_AT(c, 0));
 
     if (rc == RPN_OK) {
-        c->depth--;
+        rpn_stk_drop(c, 1);
     }
     return rc;
 }
@@ -132,22 +157,20 @@ static int c_recall(rpn_ctx_t *c)
 
 static int store_op(rpn_ctx_t *c, int op)
 {
-    const rpn_value_t *cur = rpn_var_lookup(c, c->arg);
+    var_t *cur = find_var(c, c->arg);
     rpn_value_t res;
     int rc;
 
     if (!cur) {
         return RPN_E_UNDEFINED;
     }
-    rc = rpn_binary_op(op, cur, &STK_AT(c, 0), &res);
+    rc = rpn_binary_op(op, &cur->v, &STK_AT(c, 0), &res);
     if (rc != RPN_OK) {
         return rc;
     }
-    rc = rpn_var_set(c, c->arg, &res);
-    if (rc == RPN_OK) {
-        c->depth--;
-    }
-    return rc;
+    rpn_val_move(&cur->v, &res);
+    rpn_stk_drop(c, 1);
+    return RPN_OK;
 }
 
 static int c_store_add(rpn_ctx_t *c) { return store_op(c, '+'); }
@@ -157,28 +180,41 @@ static int c_store_div(rpn_ctx_t *c) { return store_op(c, '/'); }
 
 static int c_clearvars(rpn_ctx_t *c)
 {
-    c->nvars = 0;
+    rpn_vars_drop(c->vars, &c->nvars, 0);
     return RPN_OK;
 }
 
 static int c_view(rpn_ctx_t *c)
 {
     const rpn_value_t *v = rpn_var_lookup(c, c->arg);
-    char buf[RPN_FORMAT_MAX];
-    char line[RPN_FORMAT_MAX + RPN_MAX_TOKEN + 8];
+    char buf[RPN_FORMAT_MAX + RPN_MAX_TOKEN + 8];
+    char *line = buf;
+    size_t len, need;
 
     if (!v) {
         return RPN_E_UNDEFINED;
     }
-    if (rpn_format(c, v, buf, sizeof buf) != 0) {
-        return RPN_E_TYPE;
+    if (!c->env.out) {
+        return RPN_OK;
     }
-    if (c->env.out != NULL) {
-        strcpy(line, c->arg);
-        strcat(line, " = ");
-        strcat(line, buf);
-        strcat(line, "\n");
-        c->env.out(c->env.user, line);
+    len = strlen(c->arg) + 3;
+    need = rpn_format_sized(c, v, buf + len, sizeof buf - len - 1);
+    if (!need || need > (size_t)-1 - len - 1) {
+        return RPN_E_NOMEM;
+    }
+    if (len + need + 1 > sizeof buf) {
+        line = (char *)c->env.alloc(c->env.user, len + need + 1);
+        if (!line) {
+            return RPN_E_NOMEM;
+        }
+        rpn_format_sized(c, v, line + len, need);
+    }
+    memcpy(line, c->arg, len - 3);
+    memcpy(line + len - 3, " = ", 3);
+    strcat(line, "\n");
+    c->env.out(c->env.user, line);
+    if (line != buf) {
+        c->env.release(c->env.user, line);
     }
     return RPN_OK;
 }

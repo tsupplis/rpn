@@ -1,0 +1,12 @@
+# linsolve.rpn - solve two equations and check the residual (native build)
+#
+#     2y = 4
+# x + 3y = 7
+#
+# The first equation has no x term, so the solver must exchange rows.
+[[0 2][1 3]] store { a }
+[4 7] store { b }
+
+a b solve                    # [x y]
+a swap *                     # reconstructed right-hand side
+b - norm                     # length of the residual

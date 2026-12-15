@@ -1,0 +1,11 @@
+7
+[1 2 3]
+rpn: line 4: bad argument (at)
+65536
+rpn: line 5: bad argument (vector)
+65537
+rpn: line 6: division by zero (/)
+0
+rpn: line 7: bad argument (+)
+[2]
+rpn: line 8: not valid here (unfinished vector)

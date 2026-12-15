@@ -218,7 +218,7 @@ static int unary_math(rpn_ctx_t *c, rfn_t rf, dom_t ok, cfn_t cf, int angle)
             }
             rc = rpn_ret_real(&res, d);
             if (rc == RPN_OK) {
-                STK_AT(c, 0) = res;
+                rpn_val_move(&STK_AT(c, 0), &res);
             }
             return rc;
         }
@@ -232,7 +232,7 @@ static int unary_math(rpn_ctx_t *c, rfn_t rf, dom_t ok, cfn_t cf, int angle)
         rc = rpn_ret_cx(&res, &z);
     }
     if (rc == RPN_OK) {
-        STK_AT(c, 0) = res;
+        rpn_val_move(&STK_AT(c, 0), &res);
     }
     return rc;
 }
@@ -335,7 +335,7 @@ static int trig(rpn_ctx_t *c, int which, cfn_t cf)
         }
     }
     if (rc == RPN_OK) {
-        STK_AT(c, 0) = res;
+        rpn_val_move(&STK_AT(c, 0), &res);
     }
     return rc;
 }
@@ -360,10 +360,10 @@ static int two_reals(rpn_ctx_t *c)
 }
 
 /* Replaces y (below) and x (top) by one value. */
-static int put2(rpn_ctx_t *c, const rpn_value_t *res)
+static int put2(rpn_ctx_t *c, rpn_value_t *res)
 {
-    c->depth--;
-    STK_AT(c, 0) = *res;
+    rpn_stk_drop(c, 1);
+    rpn_val_move(&STK_AT(c, 0), res);
     return RPN_OK;
 }
 
@@ -400,8 +400,8 @@ static int c_polar(rpn_ctx_t *c)
     if (rc != RPN_OK) {
         return rc;
     }
-    STK_AT(c, 1) = th;
-    STK_AT(c, 0) = r;
+    rpn_val_move(&STK_AT(c, 1), &th);
+    rpn_val_move(&STK_AT(c, 0), &r);
     return RPN_OK;
 }
 
@@ -430,8 +430,8 @@ static int c_rect(rpn_ctx_t *c)
     if (rc != RPN_OK) {
         return rc;
     }
-    STK_AT(c, 1) = y;
-    STK_AT(c, 0) = x;
+    rpn_val_move(&STK_AT(c, 1), &y);
+    rpn_val_move(&STK_AT(c, 0), &x);
     return RPN_OK;
 }
 
@@ -452,6 +452,8 @@ static int c_complex(rpn_ctx_t *c)
 
 /* ---- complex helpers ---------------------------------------------------- */
 
+/* Direct assignments through x below replace only checked scalars, which
+ * own no storage. A handler accepting arrays must move its result instead. */
 static int c_re(rpn_ctx_t *c)
 {
     rpn_value_t *x = &STK_AT(c, 0);
@@ -508,7 +510,7 @@ static int c_arg(rpn_ctx_t *c)
     rpn_to_cx(&STK_AT(c, 0), &z);
     rc = rpn_ret_real(&res, rad_to_angle(c, cx_arg(&z)));
     if (rc == RPN_OK) {
-        STK_AT(c, 0) = res;
+        rpn_val_move(&STK_AT(c, 0), &res);
     }
     return rc;
 }
@@ -630,7 +632,7 @@ static int set_disp(rpn_ctx_t *c, int mode)
     }
     c->disp = mode;
     c->digits = (int)n;
-    c->depth--;
+    rpn_stk_drop(c, 1);
     return RPN_OK;
 }
 
@@ -641,44 +643,44 @@ static int c_eng(rpn_ctx_t *c) { return set_disp(c, DISP_ENG); }
 /* ---- registry --------------------------------------------------------------------- */
 
 const rpn_cmd_t rpn_math_cmds[] = {
-    { "exp",     "e^x",    1, CMD_LASTX, c_exp      },
-    { "ln",      NULL,     1, CMD_LASTX, c_ln       },
-    { "log",     NULL,     1, CMD_LASTX, c_log      },
-    { "log2",    NULL,     1, CMD_LASTX, c_log2     },
-    { "ln1p",    "ln1+x",  1, CMD_LASTX, c_ln1p     },
-    { "expm1",   "e^x-1",  1, CMD_LASTX, c_expm1    },
-    { "pow10",   "10^x",   1, CMD_LASTX, c_pow10    },
-    { "pow2",    NULL,     1, CMD_LASTX, c_pow2     },
+    { "exp",     "e^x",    1, CMD_UNARY, c_exp      },
+    { "ln",      NULL,     1, CMD_UNARY, c_ln       },
+    { "log",     NULL,     1, CMD_UNARY, c_log      },
+    { "log2",    NULL,     1, CMD_UNARY, c_log2     },
+    { "ln1p",    "ln1+x",  1, CMD_UNARY, c_ln1p     },
+    { "expm1",   "e^x-1",  1, CMD_UNARY, c_expm1    },
+    { "pow10",   "10^x",   1, CMD_UNARY, c_pow10    },
+    { "pow2",    NULL,     1, CMD_UNARY, c_pow2     },
 
-    { "sin",     NULL,     1, CMD_LASTX, c_sin      },
-    { "cos",     NULL,     1, CMD_LASTX, c_cos      },
-    { "tan",     NULL,     1, CMD_LASTX, c_tan      },
-    { "asin",    NULL,     1, CMD_LASTX, c_asin     },
-    { "acos",    NULL,     1, CMD_LASTX, c_acos     },
-    { "atan",    NULL,     1, CMD_LASTX, c_atan     },
+    { "sin",     NULL,     1, CMD_UNARY, c_sin      },
+    { "cos",     NULL,     1, CMD_UNARY, c_cos      },
+    { "tan",     NULL,     1, CMD_UNARY, c_tan      },
+    { "asin",    NULL,     1, CMD_UNARY, c_asin     },
+    { "acos",    NULL,     1, CMD_UNARY, c_acos     },
+    { "atan",    NULL,     1, CMD_UNARY, c_atan     },
     { "atan2",   NULL,     2, CMD_LASTX, c_atan2    },
 
-    { "sinh",    NULL,     1, CMD_LASTX, c_sinh     },
-    { "cosh",    NULL,     1, CMD_LASTX, c_cosh     },
-    { "tanh",    NULL,     1, CMD_LASTX, c_tanh     },
-    { "asinh",   NULL,     1, CMD_LASTX, c_asinh    },
-    { "acosh",   NULL,     1, CMD_LASTX, c_acosh    },
-    { "atanh",   NULL,     1, CMD_LASTX, c_atanh    },
+    { "sinh",    NULL,     1, CMD_UNARY, c_sinh     },
+    { "cosh",    NULL,     1, CMD_UNARY, c_cosh     },
+    { "tanh",    NULL,     1, CMD_UNARY, c_tanh     },
+    { "asinh",   NULL,     1, CMD_UNARY, c_asinh    },
+    { "acosh",   NULL,     1, CMD_UNARY, c_acosh    },
+    { "atanh",   NULL,     1, CMD_UNARY, c_atanh    },
 
-    { "re",      NULL,     1, CMD_LASTX, c_re       },
-    { "im",      NULL,     1, CMD_LASTX, c_im       },
-    { "conj",    NULL,     1, CMD_LASTX, c_conj     },
-    { "arg",     NULL,     1, CMD_LASTX, c_arg      },
+    { "re",      NULL,     1, CMD_UNARY, c_re       },
+    { "im",      NULL,     1, CMD_UNARY, c_im       },
+    { "conj",    NULL,     1, CMD_UNARY, c_conj     },
+    { "arg",     NULL,     1, CMD_UNARY, c_arg      },
     { "complex", NULL,     2, CMD_LASTX, c_complex  },
     { "polar",   "->pol",  2, CMD_LASTX, c_polar    },
     { "rect",    "->rec",  2, CMD_LASTX, c_rect     },
-    { "demote",  NULL,     1, CMD_LASTX, c_demote   },
+    { "demote",  NULL,     1, CMD_UNARY, c_demote   },
 
-    { "floor",   NULL,     1, CMD_LASTX, c_floor    },
-    { "ceil",    NULL,     1, CMD_LASTX, c_ceil     },
-    { "round",   NULL,     1, CMD_LASTX, c_round    },
-    { "trunc",   NULL,     1, CMD_LASTX, c_trunc    },
-    { "fraction", "frac",  1, CMD_LASTX, c_fraction },
+    { "floor",   NULL,     1, CMD_UNARY, c_floor    },
+    { "ceil",    NULL,     1, CMD_UNARY, c_ceil     },
+    { "round",   NULL,     1, CMD_UNARY, c_round    },
+    { "trunc",   NULL,     1, CMD_UNARY, c_trunc    },
+    { "fraction", "frac",  1, CMD_UNARY, c_fraction },
 
     { "pi",      NULL,     0, 0,         c_pi       },
     { "e",       NULL,     0, 0,         c_e        },

@@ -15,6 +15,11 @@ static const rpn_cmd_t *const tables[] = {
     rpn_prog_cmds,
     rpn_var_cmds,
     rpn_cond_cmds,
+#if RPN_HAS_ARRAYS
+    rpn_array_cmds,
+    rpn_vector_cmds,
+    rpn_matrix_cmds,
+#endif
     NULL
 };
 

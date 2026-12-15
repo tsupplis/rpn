@@ -36,11 +36,22 @@ extern "C" {
 
 #define RPN_VERSION "0.1.0"
 
+/* The two small-model Aztec libraries omit arrays. Use the same feature
+ * selection in the library and in hosts including this header. */
+#ifdef __AZTEC__
+#define RPN_HAS_ARRAYS 0
+#else
+#define RPN_HAS_ARRAYS 1
+#endif
+
 /* Longest accepted token (characters). Buffers need RPN_MAX_TOKEN + 1. */
 #define RPN_MAX_TOKEN 64
 
-/* Stack maximum used until rpn_set_stack_max() is called. */
+/* Independent limits for stack slots and elements per array. */
 #define RPN_DEFAULT_STACK_MAX 100
+#if RPN_HAS_ARRAYS
+#define RPN_DEFAULT_ARRAY_MAX 1024
+#endif
 
 /* Run limits used until the steplimit and calllimit commands change them. */
 #define RPN_DEFAULT_STEP_LIMIT 1000000UL
@@ -89,8 +100,7 @@ typedef struct rpn_ctx_t rpn_ctx_t;
 /*
  * Tag of a value.  Arithmetic promotes int -> real -> complex.  A complex
  * result is never demoted automatically (see the "demote" command).
- * RPN_T_VECTOR and RPN_T_MATRIX are reserved for a later stage and are
- * never produced by this release.
+ * Both array tags are reserved when RPN_HAS_ARRAYS is zero.
  */
 typedef enum rpn_tag_t {
     RPN_T_INT,
@@ -109,6 +119,9 @@ typedef struct rpn_value_t {
             double re;
             double im;
         } c;
+#if RPN_HAS_ARRAYS
+        struct rpn_array_t *array;  /* opaque, never construct by hand */
+#endif
     } u;
 } rpn_value_t;
 
@@ -116,6 +129,34 @@ typedef struct rpn_value_t {
 rpn_value_t rpn_value_int(long i);
 rpn_value_t rpn_value_real(double r);
 rpn_value_t rpn_value_complex(double re, double im);
+
+#if RPN_HAS_ARRAYS
+/*
+ * Copy finite scalars into a nonempty column vector or row-major matrix.
+ * Integers become reals. A complex item promotes the array. Construction
+ * and retain return one owner. Release it before destroying c. Assignment
+ * alone creates no owner. Arrays cannot be shared between calculators.
+ *
+ * Output storage must be distinct from inputs and hold no live ownership.
+ * On failure outputs are unchanged. Release resets an owner to integer 0.
+ */
+int rpn_value_vector(rpn_ctx_t *c, size_t n, const rpn_value_t *items,
+                     rpn_value_t *out);
+int rpn_value_matrix(rpn_ctx_t *c, size_t rows, size_t cols,
+                     const rpn_value_t *items, rpn_value_t *out);
+int rpn_value_retain(rpn_ctx_t *c, const rpn_value_t *v, rpn_value_t *out);
+void rpn_value_release(rpn_value_t *v);
+
+/* Accessors borrow v. Indices start at zero. Elements are scalar copies. */
+int rpn_array_shape(const rpn_value_t *v, size_t *rows, size_t *cols,
+                    rpn_tag_t *element_type);
+int rpn_array_at(const rpn_value_t *v, size_t row, size_t col,
+                 rpn_value_t *out);
+
+/* Positive element limit for subsequent constructions and results. */
+int rpn_set_array_max(rpn_ctx_t *c, size_t max);
+size_t rpn_array_max(const rpn_ctx_t *c);
+#endif
 
 /*
  * Formats a value into buf (at least RPN_FORMAT_MAX bytes).
@@ -129,6 +170,11 @@ rpn_value_t rpn_value_complex(double re, double im);
  */
 int rpn_format(const rpn_ctx_t *c, const rpn_value_t *v, char *buf,
                size_t bufsz);
+
+/* Required bytes including NUL, or zero on invalid input or size overflow.
+ * With bufsz > 0 write a terminated prefix. Pass NULL, 0 to measure only. */
+size_t rpn_format_sized(const rpn_ctx_t *c, const rpn_value_t *v, char *buf,
+                        size_t bufsz);
 
 /*
  * Decides whether a token is a numeric literal: an int, a real, or a
@@ -172,7 +218,7 @@ typedef struct rpn_env_t {
 /* Creates a calculator.  The env structure is copied.  NULL on failure. */
 rpn_ctx_t *rpn_new(const rpn_env_t *env);
 
-/* Destroys a calculator and releases all its memory.  NULL is allowed. */
+/* Release all host-owned arrays first. NULL is allowed. */
 void rpn_free(rpn_ctx_t *c);
 
 /*
@@ -201,11 +247,15 @@ size_t rpn_depth(const rpn_ctx_t *c);
 
 /*
  * Reads the value at stack level `level` (0 = top) without changing the
- * stack.  Returns RPN_E_STACK_UNDERFLOW if level >= depth.
+ * stack. Scalars are copied by value and remain valid independently of c.
+ * An array is borrowed until the next stack change or rpn_free. Retain
+ * before then to keep a copy. Never release a borrow.
+ * Returns RPN_E_STACK_UNDERFLOW if level >= depth, leaving *out unchanged.
  */
 int rpn_peek(const rpn_ctx_t *c, size_t level, rpn_value_t *out);
 
-/* Pushes a value (int, or real/complex with finite parts). */
+/* Pushes a copy, retaining an array from c only on success. A current
+ * borrow may be pushed. The caller keeps any ownership of the input. */
 int rpn_push(rpn_ctx_t *c, const rpn_value_t *v);
 
 /* ------------------------------------------------------------------ */
@@ -213,14 +263,22 @@ int rpn_push(rpn_ctx_t *c, const rpn_value_t *v);
 /* ------------------------------------------------------------------ */
 
 /*
- * Returns 1 while a block ("program { ... }" or "function { ... }") or a
- * command's { group } is open: the tokens given to rpn_exec() are then
- * stored or collected, not executed.  A front end can use it to suppress
- * its echo.
+ * Returns 1 while a definition, a command's { group } or an array literal
+ * is open. A front end can use it to suppress echo during collection.
  */
 int rpn_in_program(const rpn_ctx_t *c);
 
-/* Finish one input source. An unfinished group or definition is discarded
+/* True for a pending literal in immediate input, outside definitions. */
+int rpn_in_literal(const rpn_ctx_t *c);
+
+#if RPN_HAS_ARRAYS
+/* A front end rejected input before it reached rpn_exec. Discard an open
+ * literal, including its tokens in a definition. Return the number of
+ * unmatched opening brackets before the rejected text, or 0 if idle. */
+int rpn_cancel_literal(rpn_ctx_t *c);
+#endif
+
+/* Finish one input source. An unfinished group, literal or block is discarded
  * and reported as RPN_E_PROGRAM. Earlier completed definitions survive.
  * Call between sources, never between chunks of the same source. */
 int rpn_end_input(rpn_ctx_t *c);
@@ -240,7 +298,8 @@ int rpn_host_command(rpn_ctx_t *c);
 
 /*
  * Extracts the next token from *pp, advancing *pp.  Tokens are separated
- * by white space, are converted to lower case, and '#' starts a comment
+ * by white space, braces and (with arrays) square brackets. Each brace
+ * or bracket delimiter is a token. Words are lower-cased and '#' starts a comment
  * that runs to the end of the line.  buf must hold at least bufsz bytes
  * (use RPN_MAX_TOKEN + 1).
  *   returns  1  token stored in buf,

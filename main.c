@@ -42,12 +42,14 @@
  */
 #include <ctype.h>
 #include <errno.h>
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include "rpn.h"
 
 #define LINE_LIMIT 256
+#define ECHO_WIDTH 79
 #define JOINED_LIMIT 4096
 /* Room to see a trailing CR and one character past the limit. */
 #define READ_CAP (LINE_LIMIT + 2)
@@ -108,14 +110,27 @@ static void print_level(rpn_ctx_t *c, size_t level)
 {
     rpn_value_t v;
     char buf[RPN_FORMAT_MAX];
+    char *text = buf;
+    size_t need;
 
     if (rpn_peek(c, level, &v) != RPN_OK) {
         return;
     }
-    if (rpn_format(c, &v, buf, sizeof buf) != 0) {
+    need = rpn_format_sized(c, &v, buf, sizeof buf);
+    if (!need) {
         strcpy(buf, "?");
+    } else if (need > sizeof buf) {
+        text = (char *)malloc(need);
+        if (!text) {
+            puts("?");
+            return;
+        }
+        rpn_format_sized(c, &v, text, need);
     }
-    puts(buf);
+    puts(text);
+    if (text != buf) {
+        free(text);
+    }
 }
 
 /* Prints levels a..b in the given direction, skipping levels too deep. */
@@ -220,9 +235,10 @@ static int run_line(cli_t *cli, const char *line)
     long lo, hi;
     int all, r, ntok = 0, printed = 0, failed = 0;
     int action;
-    int was_prog = rpn_in_program(cli->calc);
+    int was_prog = rpn_in_program(cli->calc) && !rpn_in_literal(cli->calc);
     rpn_value_t top;
-    char buf[RPN_FORMAT_MAX];
+    char buf[ECHO_WIDTH + 1];
+    size_t need;
 
     a1.kind = a2.kind = 0;
     a1.val = a2.val = 0;
@@ -304,8 +320,11 @@ static int run_line(cli_t *cli, const char *line)
     if (!cli->quiet && ntok > 0 && !printed && !was_prog &&
         !rpn_in_program(cli->calc) &&
         rpn_peek(cli->calc, 0, &top) == RPN_OK) {
-        if (rpn_format(cli->calc, &top, buf, sizeof buf) != 0) {
+        need = rpn_format_sized(cli->calc, &top, buf, sizeof buf);
+        if (!need) {
             strcpy(buf, "?");
+        } else if (need > sizeof buf) {
+            strcpy(buf + ECHO_WIDTH - 3, "...");
         }
         puts(buf);
     }
@@ -321,15 +340,31 @@ static int run_line(cli_t *cli, const char *line)
  * (0x1A, the CP/M and DOS end-of-file mark) ends the input.
  * Returns 0 at end of input.
  */
-static int read_line(FILE *f, char *buf, int *toolong, int *ended)
+static int read_line(FILE *f, char *buf, int *toolong, int *ended, int *balance)
 {
     int ch;
     size_t n = 0;
+#if RPN_HAS_ARRAYS
+    int comment = 0;
+#else
+    (void)balance;
+#endif
 
     while ((ch = getc(f)) != EOF && ch != 0x1A && ch != '\n') {
         if (ch == '\0') {
             ch = ' ';
         }
+#if RPN_HAS_ARRAYS
+        /* Count even beyond READ_CAP. A rejected line may close a literal
+         * that started earlier. Brackets in a comment have no effect. */
+        if (ch == '#') {
+            comment = 1;
+        } else if (!comment && ch == '[' && *balance < INT_MAX) {
+            (*balance)++;
+        } else if (!comment && ch == ']' && *balance > INT_MIN) {
+            (*balance)--;
+        }
+#endif
         if (n < READ_CAP) {
             buf[n++] = (char)ch;
         }
@@ -379,22 +414,37 @@ static int process(cli_t *cli, FILE *f)
     int continued;
     int mark;
     int toolong, ended = 0;
+    int balance = 0;
+#if RPN_HAS_ARRAYS
+    int discard = 0;
+#endif
     unsigned long last_token_line = 0;
 
     cli->lineno = 0;
-    while (!cli->done && !ended && read_line(f, line, &toolong, &ended)) {
+    while (!cli->done && !ended && read_line(f, line, &toolong, &ended, &balance)) {
         cli->lineno++;
-        if (toolong) {
-            report(cli, "line longer than 256 characters");
-            pending = 0;
-            acc_len = 0;
+#if RPN_HAS_ARRAYS
+        if (discard) {
+            if (balance <= -discard) {
+                discard = balance = 0;
+            }
             continue;
         }
+#endif
         mark = cont_mark(line);
         continued = (mark >= 0);
         n = continued ? (size_t)mark : strlen(line);
-        if (acc_len + n > JOINED_LIMIT) {
-            report(cli, "continued line longer than 4096 characters");
+        if (toolong || acc_len + n > JOINED_LIMIT) {
+            report(cli, toolong ? "line longer than 256 characters" :
+                                  "continued line longer than 4096 characters");
+#if RPN_HAS_ARRAYS
+            /* Ignore the remaining lines of a damaged literal. Its tail
+             * must never be executed as independent scalar commands. */
+            discard = rpn_cancel_literal(cli->calc);
+            if (!discard || balance <= -discard) {
+                discard = balance = 0;
+            }
+#endif
             pending = 0;
             acc_len = 0;
             continue;
@@ -408,6 +458,7 @@ static int process(cli_t *cli, FILE *f)
         }
         pending = 0;
         acc_len = 0;
+        balance = 0;
         if (run_line(cli, acc)) {
             last_token_line = cli->lineno;
         }

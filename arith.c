@@ -16,8 +16,6 @@
 #include <math.h>
 #include "intern.h"
 
-typedef int (*binfn_t)(const rpn_value_t *y, const rpn_value_t *x,
-                       rpn_value_t *out);
 typedef int (*unfn_t)(const rpn_value_t *x, rpn_value_t *out);
 typedef int (*cxbin_t)(cx_t *r, const cx_t *a, const cx_t *b);
 
@@ -100,20 +98,17 @@ static int l_mul(long a, long b, long *r)
 }
 
 /* Applies a binary function to y (below) and x (top). */
-static int binop(rpn_ctx_t *c, binfn_t fn)
+static int binop(rpn_ctx_t *c, int op)
 {
     rpn_value_t res;
     int rc;
 
-    if (!is_num(&STK_AT(c, 0)) || !is_num(&STK_AT(c, 1))) {
-        return RPN_E_TYPE;
-    }
-    rc = fn(&STK_AT(c, 1), &STK_AT(c, 0), &res);
+    rc = rpn_binary_op(op, &STK_AT(c, 1), &STK_AT(c, 0), &res);
     if (rc != RPN_OK) {
         return rc;
     }
-    c->depth--;
-    STK_AT(c, 0) = res;
+    rpn_stk_drop(c, 1);
+    rpn_val_move(&STK_AT(c, 0), &res);
     return RPN_OK;
 }
 
@@ -129,7 +124,7 @@ static int unop(rpn_ctx_t *c, unfn_t fn)
     if (rc != RPN_OK) {
         return rc;
     }
-    STK_AT(c, 0) = res;
+    rpn_val_move(&STK_AT(c, 0), &res);
     return RPN_OK;
 }
 
@@ -455,11 +450,11 @@ static int f_sqrt(rpn_ctx_t *c, const rpn_value_t *x, rpn_value_t *o)
 
 /* ---- command handlers -------------------------------------------- */
 
-static int c_add(rpn_ctx_t *c) { return binop(c, f_add); }
-static int c_sub(rpn_ctx_t *c) { return binop(c, f_sub); }
-static int c_mul(rpn_ctx_t *c) { return binop(c, f_mul); }
-static int c_div(rpn_ctx_t *c) { return binop(c, f_div); }
-static int c_mod(rpn_ctx_t *c) { return binop(c, f_mod); }
+static int c_add(rpn_ctx_t *c) { return binop(c, '+'); }
+static int c_sub(rpn_ctx_t *c) { return binop(c, '-'); }
+static int c_mul(rpn_ctx_t *c) { return binop(c, '*'); }
+static int c_div(rpn_ctx_t *c) { return binop(c, '/'); }
+static int c_mod(rpn_ctx_t *c) { return binop(c, '%'); }
 static int c_neg(rpn_ctx_t *c) { return unop(c, f_neg); }
 static int c_inv(rpn_ctx_t *c) { return unop(c, f_inv); }
 static int c_abs(rpn_ctx_t *c) { return unop(c, f_abs); }
@@ -478,8 +473,8 @@ static int c_pow(rpn_ctx_t *c)
     if (rc != RPN_OK) {
         return rc;
     }
-    c->depth--;
-    STK_AT(c, 0) = res;
+    rpn_stk_drop(c, 1);
+    rpn_val_move(&STK_AT(c, 0), &res);
     return RPN_OK;
 }
 
@@ -495,7 +490,7 @@ static int c_sqrt(rpn_ctx_t *c)
     if (rc != RPN_OK) {
         return rc;
     }
-    STK_AT(c, 0) = res;
+    rpn_val_move(&STK_AT(c, 0), &res);
     return RPN_OK;
 }
 
@@ -512,14 +507,19 @@ static int c_percent(rpn_ctx_t *c)
     if (rc != RPN_OK) {
         return rc;
     }
-    STK_AT(c, 0) = res;
+    rpn_val_move(&STK_AT(c, 0), &res);
     return RPN_OK;
 }
 
-/* y op x on two numbers, without touching the stack. */
+/* Shared by arithmetic and store commands. */
 int rpn_binary_op(int op, const rpn_value_t *y, const rpn_value_t *x,
                   rpn_value_t *out)
 {
+#if RPN_HAS_ARRAYS
+    if (rpn_is_array(y) || rpn_is_array(x)) {
+        return rpn_array_op(op, y, x, out);
+    }
+#endif
     if (!is_num(y) || !is_num(x)) {
         return RPN_E_TYPE;
     }
@@ -532,6 +532,8 @@ int rpn_binary_op(int op, const rpn_value_t *y, const rpn_value_t *x,
         return f_mul(y, x, out);
     case '/':
         return f_div(y, x, out);
+    case '%':
+        return f_mod(y, x, out);
     default:
         break;
     }
@@ -543,12 +545,12 @@ const rpn_cmd_t rpn_arith_cmds[] = {
     { "-",       NULL,  2, CMD_LASTX, c_sub     },
     { "*",       NULL,  2, CMD_LASTX, c_mul     },
     { "/",       NULL,  2, CMD_LASTX, c_div     },
-    { "neg",     "chs", 1, CMD_LASTX, c_neg     },
-    { "inv",     "1/x", 1, CMD_LASTX, c_inv     },
-    { "abs",     NULL,  1, CMD_LASTX, c_abs     },
+    { "neg",     "chs", 1, CMD_UNARY, c_neg     },
+    { "inv",     "1/x", 1, CMD_UNARY, c_inv     },
+    { "abs",     NULL,  1, CMD_UNARY, c_abs     },
     { "mod",     NULL,  2, CMD_LASTX, c_mod     },
-    { "sq",      "x^2", 1, CMD_LASTX, c_sq      },
-    { "sqrt",    NULL,  1, CMD_LASTX, c_sqrt    },
+    { "sq",      "x^2", 1, CMD_UNARY, c_sq      },
+    { "sqrt",    NULL,  1, CMD_UNARY, c_sqrt    },
     { "pow",     "y^x", 2, CMD_LASTX, c_pow     },
     { "percent", "%",   2, CMD_LASTX, c_percent },
     { NULL,      NULL,  0, 0,         NULL      }

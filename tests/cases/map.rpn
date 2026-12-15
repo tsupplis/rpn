@@ -1,0 +1,10 @@
+degrees [0 90 180 270] sin
+lastx
+strict [[4 9 1][0 1 -1]] sqrt
+lastx
+drop lenient sqrt
+[(3,4) (0,2)] abs
+[[1 2][4 8]] inv
+[[1 2][3 4]] sq
+[1 0] inv
+lastx

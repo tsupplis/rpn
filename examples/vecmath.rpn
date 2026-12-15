@@ -1,0 +1,17 @@
+# vecmath.rpn - resolve a force along a direction (native build)
+#
+# Project force onto a nonzero direction. Dividing by the length
+# makes the result independent of the scale of the direction.
+function { project
+  local { force direction }
+  direction dup norm /  local { unit }
+  unit force dot  unit *
+}
+
+[3 4 5] [0 0 2] project       # force along the vertical axis
+[3 4 5] swap -                # horizontal component
+norm                          # horizontal magnitude
+clear
+
+# Vertical component of a force of magnitude 5 at four elevations.
+degrees [0 30 90 -90] sin 5 *

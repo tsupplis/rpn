@@ -1,0 +1,8 @@
+7
+[1 # continued on the next line
+2 3]
+clear [5] 65536 at
+clear 1 65537 vector
+clear [1 2] 0 /
+clear [1 2] [2] +
+clear 9 [1 2

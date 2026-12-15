@@ -1,0 +1,16 @@
+# Duplicate across the first stack growth, then check every level in order.
+1 2 3 4 5 6 7 (8,9) dup
+rolldown swap rollup
+* p
+
+# The earlier copy, the recalled sum and LASTX must survive clearvars.
+clear 6 7 + drop (2,3) dup store { z }
+(1,-1) store+ { z } z clearvars lastx
+* p
+
+# Replacing the callee's local must leave the caller's binding alone.
+clear
+function { inner local { q } 12 local { q } q return }
+function { outer local { q } q inner q }
+9 outer
+* p

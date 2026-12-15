@@ -1,5 +1,5 @@
 /*
- * value.c - value constructors, number parsing and number formatting.
+ * value.c - value ownership, scalar constructors and number parsing.
  *
  * Literal grammar (after lower-casing):
  *     int     :  [+-] digits
@@ -8,19 +8,97 @@
  *     complex :  "(" scalar "," scalar ")"   no spaces, each scalar an int
  *                or a real; the value is always complex.
  * A lone "+", "-", "." or "e" is not a number.
- *
- * Display modes (reals and the parts of complex values; ints are never
- * affected):
- *     all   %.12g, with ".0" added when the text has no '.' or 'e'
- *     fix n n digits after the point; |x| >= 1e15 falls back to sci
- *     sci n n digits after the point, exponent form  d.ddde+xx
- *     eng n n digits after the point, exponent a multiple of 3
  */
 #include <ctype.h>
-#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include "intern.h"
+
+/* ---- ownership ----------------------------------------------------- */
+
+#if RPN_HAS_ARRAYS
+int rpn_is_array(const rpn_value_t *v)
+{
+    return v->tag == RPN_T_VECTOR || v->tag == RPN_T_MATRIX;
+}
+#endif
+
+/* Scalars own no external storage. A move empties its source without
+ * releasing what it has just transferred to the destination. */
+static void empty_value(rpn_value_t *v)
+{
+    v->tag = RPN_T_INT;
+    v->u.i = 0L;
+}
+
+void rpn_val_drop(rpn_value_t *v)
+{
+#if RPN_HAS_ARRAYS
+    if (rpn_is_array(v)) {
+        rpn_array_t *a = v->u.array;
+        rpn_env_t *env = &a->owner->env;
+
+        if (--a->refs == 0) {
+            env->release(env->user, a->data);
+            env->release(env->user, a);
+        }
+    }
+#endif
+    empty_value(v);
+}
+
+void rpn_val_copy(rpn_value_t *dst, const rpn_value_t *src)
+{
+    if (dst != src) {
+#if RPN_HAS_ARRAYS
+        if (rpn_is_array(src)) {
+            src->u.array->refs++;
+        }
+        rpn_val_drop(dst);
+#endif
+        *dst = *src;
+    }
+}
+
+void rpn_val_move(rpn_value_t *dst, rpn_value_t *src)
+{
+    if (dst != src) {
+#if RPN_HAS_ARRAYS
+        rpn_val_drop(dst);
+#endif
+        *dst = *src;
+        empty_value(src);
+    }
+}
+
+#if RPN_HAS_ARRAYS
+int rpn_value_retain(rpn_ctx_t *c, const rpn_value_t *v, rpn_value_t *out)
+{
+    if (!c || !v || !out || out == v) {
+        return RPN_E_BAD_ARG;
+    }
+    if (rpn_is_array(v) && v->u.array) {
+        if (v->u.array->owner != c) {
+            return RPN_E_BAD_ARG;
+        }
+    } else if (v->tag != RPN_T_INT && v->tag != RPN_T_REAL &&
+               v->tag != RPN_T_COMPLEX) {
+        return RPN_E_TYPE;
+    }
+    empty_value(out);
+    rpn_val_copy(out, v);
+    return RPN_OK;
+}
+
+void rpn_value_release(rpn_value_t *v)
+{
+    if (v) {
+        rpn_val_drop(v);
+    }
+}
+#endif
+
+/* ---- constructors -------------------------------------------------- */
 
 rpn_value_t rpn_value_int(long i)
 {
@@ -202,127 +280,4 @@ int rpn_parse_number(const char *token, rpn_value_t *out)
     int err = RPN_OK;
 
     return rpn_num_parse(token, out, &err);
-}
-
-/* ---- formatting ---------------------------------------------------- */
-
-/*
- * Formats a real as the "all" mode does: up to 12 significant digits,
- * without trailing zeros.  The zeros are removed here because some C
- * libraries (Aztec C) do not do it for %g.
- */
-static void fmt_all(char *buf, double x, int force_point)
-{
-    char *e, *end;
-    char tail[16];
-
-    sprintf(buf, "%.12g", x);
-    e = strchr(buf, 'e');
-    tail[0] = '\0';
-    if (e != NULL) {
-        strcpy(tail, e);
-        *e = '\0';
-    }
-    if (strchr(buf, '.') != NULL) {
-        end = buf + strlen(buf);
-        while (end[-1] == '0') {
-            *--end = '\0';
-        }
-        if (end[-1] == '.') {
-            *--end = '\0';
-        }
-    }
-    strcat(buf, tail);
-    if (force_point && strpbrk(buf, ".e") == NULL) {
-        strcat(buf, ".0");
-    }
-}
-
-static void fmt_sci(char *buf, double x, int digits)
-{
-    sprintf(buf, "%.*e", digits, x);
-}
-
-/*
- * Engineering notation: the exponent is a multiple of 3 and the mantissa
- * lies in [1, 1000) (0 prints as 0.00e0).  Rounding can carry a mantissa
- * of 999.99.. up to 1000, which moves it to the next exponent.
- */
-static void fmt_eng(char *buf, double x, int digits)
-{
-    int e, e3 = 0, offset = 0;
-    double ax = fabs(x);
-
-    if (ax != 0.0) {
-        /* Keep the power of ten used as divisor in the normal range. */
-        if (ax < 1e-300) {
-            x *= 1e300;
-            ax = fabs(x);
-            offset = -300;
-        }
-        e = (int)floor(log10(ax));
-        e3 = (e >= 0) ? (e / 3) * 3 : -((-e + 2) / 3) * 3;
-        if (ax / pow(10.0, (double)e3) < 1.0) {
-            e3 -= 3;
-        }
-        sprintf(buf, "%.*f", digits, x / pow(10.0, (double)e3));
-        if (fabs(atof(buf)) >= 1000.0) {
-            e3 += 3;
-            sprintf(buf, "%.*f", digits, x / pow(10.0, (double)e3));
-        }
-    } else {
-        sprintf(buf, "%.*f", digits, 0.0);
-    }
-    sprintf(buf + strlen(buf), "e%d", e3 + offset);
-}
-
-static void fmt_real(const rpn_ctx_t *c, char *buf, double x)
-{
-    int mode = c ? c->disp : DISP_ALL;
-    int digits = c ? c->digits : 0;
-
-    if (mode == DISP_FIX && fabs(x) < 1e15) {
-        sprintf(buf, "%.*f", digits, x);
-        if (strchr(buf, '.') == NULL) {
-            strcat(buf, ".");
-        }
-    } else if (mode == DISP_FIX || mode == DISP_SCI) {
-        fmt_sci(buf, x, digits);
-    } else if (mode == DISP_ENG) {
-        fmt_eng(buf, x, digits);
-    } else {
-        fmt_all(buf, x, 1);
-    }
-}
-
-int rpn_format(const rpn_ctx_t *c, const rpn_value_t *v, char *buf,
-               size_t bufsz)
-{
-    char re[48];
-    char im[48];
-
-    if (bufsz < RPN_FORMAT_MAX) {
-        return -1;
-    }
-    if (v->tag == RPN_T_INT) {
-        sprintf(buf, "%ld", v->u.i);
-        return 0;
-    }
-    if (v->tag == RPN_T_REAL) {
-        if (!RPN_FINITE(v->u.r)) {
-            return -1;
-        }
-        fmt_real(c, buf, v->u.r);
-        return 0;
-    }
-    if (v->tag == RPN_T_COMPLEX) {
-        if (!RPN_FINITE(v->u.c.re) || !RPN_FINITE(v->u.c.im)) {
-            return -1;
-        }
-        fmt_real(c, re, v->u.c.re);
-        fmt_real(c, im, v->u.c.im);
-        sprintf(buf, "(%s,%s)", re, im);
-        return 0;
-    }
-    return -1;
 }

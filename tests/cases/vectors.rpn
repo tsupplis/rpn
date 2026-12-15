@@ -1,0 +1,28 @@
+# Constructors, stack order and binding aliases
+1 2 3 3 vector
+dup store { v } 2 *
+v
+[1 2 3] store+ { v } v
+clear
+function { scale local { a } a 3 * a }
+[3 4] scale
+* p
+clear
+# Products and LASTX
+[1 2 3][4 5 6] dot
+lastx
+[(1,2) 3] [4 (0,1)] *
+[1 0 0] [0 1 0] cross
+[(3,4) 12] norm
+clear
+# Zero-based indices and typed unpacking
+[5 7 9] 0 at
+[5 7 9] 2 at
+clear [5 7 9] unpack
+* p
+vector
+size
+clear
+function { literal [1 2] }
+1 x=0? [7 9] literal
+* p

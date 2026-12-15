@@ -1,0 +1,11 @@
+7
+rpn: line 2: bad argument (])
+7
+rpn: line 3: domain error (inverse)
+[[1 2][2 4]]
+rpn: line 4: bad argument (*)
+[[3 4]]
+rpn: line 5: bad argument (at)
+0
+5.0
+rpn: line 7: not valid here (unfinished matrix)

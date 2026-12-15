@@ -34,7 +34,7 @@ fuzz: ../native/fuzz
 ../native/fuzz: fuzz.c ../rpn.h ../native/librpn.a
 	$(CC) $(CFLAGS) -I.. -o ../native/fuzz fuzz.c ../native/librpn.a -lm
 
-../native/unit: unit.c ../rpn.h ../native/librpn.a
+../native/unit: unit.c ../rpn.h ../intern.h ../compat.h ../native/librpn.a
 	$(CC) $(CFLAGS) -I.. -o ../native/unit unit.c ../native/librpn.a -lm
 
 clean:

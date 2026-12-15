@@ -1,0 +1,22 @@
+rpn: line 1: unknown command ([1])
+rpn: line 2: unknown command ([[1]])
+rpn: line 3: unknown command (vector)
+rpn: line 4: unknown command (matrix)
+rpn: line 5: unknown command (dot)
+rpn: line 6: unknown command (cross)
+rpn: line 7: unknown command (norm)
+rpn: line 8: unknown command (rows)
+rpn: line 9: unknown command (cols)
+rpn: line 10: unknown command (size)
+rpn: line 11: unknown command (at)
+rpn: line 12: unknown command (unpack)
+7
+7
+21
+5.0
+8
+8
+4
+4
+6
+9

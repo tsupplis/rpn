@@ -25,7 +25,12 @@ HEADERS = rpn.h intern.h compat.h
 
 # ---- native ---------------------------------------------------------
 
-NOBJ    = $(NATIVE)/arith.o $(NATIVE)/cmd.o $(NATIVE)/complex.o $(NATIVE)/cond.o $(NATIVE)/ctx.o $(NATIVE)/lexer.o $(NATIVE)/mathfn.o $(NATIVE)/prog.o $(NATIVE)/stack.o $(NATIVE)/value.o $(NATIVE)/vars.o
+NOBJ    = $(NATIVE)/arith.o $(NATIVE)/array.o $(NATIVE)/arrcmd.o \
+          $(NATIVE)/arrmath.o $(NATIVE)/cmd.o $(NATIVE)/complex.o \
+          $(NATIVE)/cond.o $(NATIVE)/ctx.o $(NATIVE)/format.o \
+          $(NATIVE)/lexer.o $(NATIVE)/mathfn.o $(NATIVE)/matrix.o \
+          $(NATIVE)/prog.o $(NATIVE)/stack.o $(NATIVE)/value.o \
+          $(NATIVE)/vars.o $(NATIVE)/vector.o
 
 native: $(NATIVE)/rpn 
 
@@ -41,6 +46,15 @@ $(NATIVE)/librpn.a: $(NOBJ)
 $(NATIVE)/main.o: main.c $(HEADERS)
 	@mkdir -p $(NATIVE)
 	$(CC) $(CFLAGS) -c main.c -o $@
+$(NATIVE)/array.o: array.c $(HEADERS)
+	@mkdir -p $(NATIVE)
+	$(CC) $(CFLAGS) -c array.c -o $@
+$(NATIVE)/arrcmd.o: arrcmd.c $(HEADERS)
+	@mkdir -p $(NATIVE)
+	$(CC) $(CFLAGS) -c arrcmd.c -o $@
+$(NATIVE)/arrmath.o: arrmath.c $(HEADERS)
+	@mkdir -p $(NATIVE)
+	$(CC) $(CFLAGS) -c arrmath.c -o $@
 $(NATIVE)/arith.o: arith.c $(HEADERS)
 	@mkdir -p $(NATIVE)
 	$(CC) $(CFLAGS) -c arith.c -o $@
@@ -53,12 +67,18 @@ $(NATIVE)/complex.o: complex.c $(HEADERS)
 $(NATIVE)/ctx.o: ctx.c $(HEADERS)
 	@mkdir -p $(NATIVE)
 	$(CC) $(CFLAGS) -c ctx.c -o $@
+$(NATIVE)/format.o: format.c $(HEADERS)
+	@mkdir -p $(NATIVE)
+	$(CC) $(CFLAGS) -c format.c -o $@
 $(NATIVE)/lexer.o: lexer.c $(HEADERS)
 	@mkdir -p $(NATIVE)
 	$(CC) $(CFLAGS) -c lexer.c -o $@
 $(NATIVE)/mathfn.o: mathfn.c $(HEADERS)
 	@mkdir -p $(NATIVE)
 	$(CC) $(CFLAGS) -c mathfn.c -o $@
+$(NATIVE)/matrix.o: matrix.c $(HEADERS)
+	@mkdir -p $(NATIVE)
+	$(CC) $(CFLAGS) -c matrix.c -o $@
 $(NATIVE)/cond.o: cond.c $(HEADERS)
 	@mkdir -p $(NATIVE)
 	$(CC) $(CFLAGS) -c cond.c -o $@
@@ -74,6 +94,9 @@ $(NATIVE)/stack.o: stack.c $(HEADERS)
 $(NATIVE)/value.o: value.c $(HEADERS)
 	@mkdir -p $(NATIVE)
 	$(CC) $(CFLAGS) -c value.c -o $@
+$(NATIVE)/vector.o: vector.c $(HEADERS)
+	@mkdir -p $(NATIVE)
+	$(CC) $(CFLAGS) -c vector.c -o $@
 
 # ---- Aztec C 4.3: CP/M-86 and MS-DOS -------------------------------
 # The compiler, the librarian and the objects are shared: the objects are
@@ -88,6 +111,8 @@ $(NATIVE)/value.o: value.c $(HEADERS)
 # (append) is used instead.  Modules are added in dependency order, as the
 # librarian makes a single pass.
 #
+# Both Aztec targets use the scalar interface in rpn.h. Array and vector
+# modules are native only, leaving the 16-bit code segment for scalar work.
 # One binary per target, linked with -lm87s: the start-up code probes for
 # an 8087 (or a later FPU) and uses it when present, otherwise the floating
 # point runs in software.  There is no separate "87" build.  emu2 has no
@@ -106,7 +131,7 @@ $(NATIVE)/value.o: value.c $(HEADERS)
 AZOBJ   = $(AZOBJ1) $(AZOBJ2) $(AZOBJ3)
 AZOBJ1  = $(CPM86)/ctx.o $(CPM86)/prog.o $(CPM86)/cmd.o $(CPM86)/vars.o
 AZOBJ2  = $(CPM86)/cond.o $(CPM86)/mathfn.o $(CPM86)/arith.o $(CPM86)/stack.o
-AZOBJ3  = $(CPM86)/complex.o $(CPM86)/value.o $(CPM86)/lexer.o
+AZOBJ3  = $(CPM86)/format.o $(CPM86)/complex.o $(CPM86)/value.o $(CPM86)/lexer.o
 
 cpm86: $(CPM86)/rpn.cmd
 
@@ -147,6 +172,9 @@ $(CPM86)/complex.o: complex.c $(HEADERS)
 $(CPM86)/ctx.o: ctx.c $(HEADERS)
 	@mkdir -p $(CPM86)
 	$(AZCC) -c -o $@ ctx.c
+$(CPM86)/format.o: format.c $(HEADERS)
+	@mkdir -p $(CPM86)
+	$(AZCC) -c -o $@ format.c
 $(CPM86)/lexer.o: lexer.c $(HEADERS)
 	@mkdir -p $(CPM86)
 	$(AZCC) -c -o $@ lexer.c

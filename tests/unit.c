@@ -9,7 +9,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include "rpn.h"
+#include "intern.h"
 
 static int checks = 0;
 static int failures = 0;
@@ -29,9 +29,13 @@ typedef struct mock_t {
     int frees;
     int calls;         /* allocation attempts                         */
     int fail_at;       /* fail the Nth attempt (1-based); 0 = never   */
+    size_t max_block;  /* optional limit on a single allocation       */
     int nerrors;
     int last_code;
     char last_msg[160];
+    char output[256];
+    rpn_ctx_t *inspect; /* optional observation before error unwinding */
+    long local_at_error;
 } mock_t;
 
 static void *m_alloc(void *u, size_t n)
@@ -39,7 +43,8 @@ static void *m_alloc(void *u, size_t n)
     mock_t *m = (mock_t *)u;
 
     m->calls++;
-    if (m->fail_at != 0 && m->calls == m->fail_at) {
+    if ((m->fail_at != 0 && m->calls == m->fail_at) ||
+        (m->max_block && n > m->max_block)) {
         return NULL;
     }
     m->allocs++;
@@ -59,6 +64,20 @@ static void m_error(void *u, int code, const char *msg)
     m->nerrors++;
     m->last_code = code;
     strncpy(m->last_msg, msg, sizeof m->last_msg - 1);
+    if (m->inspect) {
+        const rpn_value_t *v = rpn_var_lookup(m->inspect, "a");
+
+        if (v && v->tag == RPN_T_INT) {
+            m->local_at_error = v->u.i;
+        }
+    }
+}
+
+static void m_out(void *u, const char *text)
+{
+    mock_t *m = (mock_t *)u;
+
+    strncpy(m->output, text, sizeof m->output - 1);
 }
 
 static rpn_ctx_t *make(mock_t *m)
@@ -223,6 +242,7 @@ static void test_format(void)
           strcmp(buf, "1e+100") == 0);
     CHECK(rpn_format(NULL, &v, small, sizeof small) == -1);
     v.tag = RPN_T_MATRIX;
+    v.u.array = NULL;
     CHECK(rpn_format(NULL, &v, buf, sizeof buf) == -1);
 }
 
@@ -392,13 +412,18 @@ static void test_push_api(void)
     v = rpn_value_real(1e308 * 10);
     CHECK(rpn_push(c, &v) == RPN_E_REAL_OVERFLOW);
     v.tag = RPN_T_VECTOR;
+    v.u.array = NULL;
     CHECK(rpn_push(c, &v) == RPN_E_TYPE);
     v = rpn_value_complex(1.0, 2.0);
     CHECK(rpn_push(c, &v) == RPN_OK);
     v = rpn_value_complex(1.0, 1e308 * 10);
     CHECK(rpn_push(c, &v) == RPN_E_REAL_OVERFLOW);
     CHECK(rpn_depth(c) == 3);
+    CHECK(rpn_peek(c, 0, &v) == RPN_OK);
+    CHECK(rpn_peek(c, 3, &v) == RPN_E_STACK_UNDERFLOW);
     rpn_free(c);
+    CHECK(v.tag == RPN_T_COMPLEX && v.u.c.re == 1.0 && v.u.c.im == 2.0);
+    CHECK(m.allocs == m.frees);
 }
 
 static void test_type_error(void)
@@ -407,10 +432,9 @@ static void test_type_error(void)
     rpn_ctx_t *c = make(&m);
     rpn_value_t v;
 
-    /* The reserved tags cannot be pushed through the API, so inject one
-     * by poking the stack through a push of a real and checking the
-     * public error for an unsupported tag at format time instead. */
+    /* A vector tag alone is not a constructed value. */
     v.tag = RPN_T_VECTOR;
+    v.u.array = NULL;
     CHECK(rpn_push(c, &v) == RPN_E_TYPE);
     rpn_free(c);
 }
@@ -494,6 +518,7 @@ static void test_error_coverage(void)
         rpn_value_t v;
 
         v.tag = RPN_T_MATRIX;
+        v.u.array = NULL;
         code = rpn_push(c, &v);
         CHECK(code == RPN_E_TYPE);
         seen[code] = 1;
@@ -1814,6 +1839,903 @@ static void test_block_boundaries(void)
     CHECK(m.allocs == m.frees);
 }
 
+/* An empty owner is represented by integer zero, including after a move. */
+static void test_value_owners(void)
+{
+    rpn_value_t a, b;
+
+    a = rpn_value_complex(3.0, -4.0);
+    b = rpn_value_int(7L);
+    rpn_val_copy(&b, &a);
+    rpn_val_copy(&b, &b);
+    rpn_val_drop(&a);
+    CHECK(a.tag == RPN_T_INT && a.u.i == 0);
+    CHECK(b.tag == RPN_T_COMPLEX && b.u.c.re == 3.0 && b.u.c.im == -4.0);
+    rpn_val_move(&b, &b);
+    CHECK(b.tag == RPN_T_COMPLEX && b.u.c.re == 3.0 && b.u.c.im == -4.0);
+    a = rpn_value_real(2.5);
+    rpn_val_move(&b, &a);
+    CHECK(a.tag == RPN_T_INT && a.u.i == 0);
+    rpn_val_drop(&a);
+    CHECK(b.tag == RPN_T_REAL && b.u.r == 2.5);
+    a = rpn_value_int(-9L);
+    rpn_val_move(&b, &a);
+    CHECK(b.tag == RPN_T_INT && b.u.i == -9);
+    CHECK(a.tag == RPN_T_INT && a.u.i == 0);
+    rpn_val_drop(&b);
+}
+
+/* Fail growth at the point of use, after setup has succeeded. */
+static void test_owner_failures(void)
+{
+    mock_t m;
+    rpn_ctx_t *c = make(&m);
+    rpn_value_t v;
+    int calls;
+
+    CHECK(run(c, "8 3 - drop 9 store { a } 0 store/ { a }") == RPN_E_DIV_ZERO);
+    CHECK(rpn_depth(c) == 1 && top_is_int(c, 0));
+    CHECK(run(c, "a lastx") == RPN_OK && top_is_int(c, 3));
+    CHECK(rpn_peek(c, 1, &v) == RPN_OK && v.tag == RPN_T_INT && v.u.i == 9);
+
+    CHECK(run(c, "clear 1 2 3 4 5 6 7 (8,9)") == RPN_OK);
+    m.fail_at = m.calls + 1;
+    CHECK(run(c, "dup") == RPN_E_NOMEM);
+    CHECK(rpn_depth(c) == 8 && top_is_cx(c, 8, 9));
+    m.fail_at = m.calls + 1;
+    CHECK(run(c, "recall { a }") == RPN_E_NOMEM);
+    CHECK(rpn_depth(c) == 8 && top_is_cx(c, 8, 9));
+    CHECK(run(c, "dup drop a") == RPN_OK && top_is_int(c, 9));
+    calls = m.calls;
+    CHECK(run(c, "clear (2,3) dup store { a } conj lastx a clearvars") == RPN_OK);
+    CHECK(m.calls == calls && rpn_depth(c) == 3 && top_is_cx(c, 2, 3));
+    CHECK(run(c, "drop") == RPN_OK && top_is_cx(c, 2, 3));
+    CHECK(run(c, "drop") == RPN_OK && top_is_cx(c, 2, -3));
+    rpn_free(c);
+    CHECK(m.allocs == m.frees);
+}
+
+/* The first group fills the locals table. In the next group a is a
+ * replacement and k requires growth. Observe a before the run unwinds. */
+static void test_local_replacement(void)
+{
+    mock_t m;
+    rpn_ctx_t *c = make(&m);
+    rpn_value_t v;
+
+    CHECK(run(c, "function { wide local { a b c d f g h j } "
+                 "local { a k } a k } function { haltfn local { a } stop } "
+                 "function { outer local { a } a haltfn 99 }") == RPN_OK);
+    CHECK(run(c, "42 store { a } 0 haltfn 8 3 - drop 11 12 1 2 3 4 5 6 7 8")
+          == RPN_OK);
+    m.inspect = c;
+    m.fail_at = m.calls + 1;
+    CHECK(run(c, "wide") == RPN_E_NOMEM && m.nerrors == 1);
+    m.inspect = NULL;
+    CHECK(m.local_at_error == 1);
+    CHECK(rpn_depth(c) == 2 && top_is_int(c, 12));
+    CHECK(rpn_peek(c, 1, &v) == RPN_OK && v.tag == RPN_T_INT && v.u.i == 11);
+    CHECK(run(c, "lastx") == RPN_OK && top_is_int(c, 3));
+    CHECK(run(c, "drop a") == RPN_OK && top_is_int(c, 42));
+    CHECK(run(c, "drop 1 2 3 4 5 6 7 8 wide") == RPN_OK);
+    CHECK(rpn_depth(c) == 2 && top_is_int(c, 12));
+    CHECK(run(c, "drop") == RPN_OK && top_is_int(c, 11));
+    CHECK(run(c, "outer") == RPN_OK && rpn_depth(c) == 0);
+    CHECK(run(c, "a") == RPN_OK && top_is_int(c, 42));
+    rpn_free(c);
+    CHECK(m.allocs == m.frees);
+}
+
+static void test_vector_api(void)
+{
+    mock_t m, other;
+    rpn_ctx_t *c = make(&m);
+    rpn_ctx_t *b = make(&other);
+    rpn_value_t items[2], v, owned, borrow, x;
+    rpn_tag_t tag;
+    size_t rows, cols;
+    int calls, frees, i;
+
+    items[0] = rpn_value_int(7L);
+    items[1] = rpn_value_complex(-2.0, 3.0);
+    v = rpn_value_int(19L);
+    CHECK(rpn_array_max(c) == RPN_DEFAULT_ARRAY_MAX);
+    CHECK(rpn_set_array_max(c, 0) == RPN_E_BAD_ARG);
+    CHECK(rpn_set_array_max(c, 2) == RPN_OK);
+    calls = m.calls;
+    CHECK(rpn_value_vector(c, 0, items, &v) == RPN_E_BAD_ARG);
+    CHECK(rpn_value_vector(c, 3, items, &v) == RPN_E_BAD_ARG);
+    CHECK(rpn_value_vector(c, (size_t)-1, items, &v) == RPN_E_BAD_ARG);
+    CHECK(rpn_value_vector(c, 2, NULL, &v) == RPN_E_BAD_ARG);
+    CHECK(m.calls == calls && v.tag == RPN_T_INT && v.u.i == 19);
+    for (i = 1; i <= 2; i++) {
+        m.fail_at = m.calls + i;
+        CHECK(rpn_value_vector(c, 2, items, &v) == RPN_E_NOMEM);
+        CHECK(v.tag == RPN_T_INT && v.u.i == 19 && m.allocs == m.frees + 1);
+    }
+    CHECK(rpn_value_vector(c, 2, items, &v) == RPN_OK);
+    items[0] = rpn_value_real(15.0);
+    CHECK(rpn_array_shape(&v, &rows, &cols, &tag) == RPN_OK &&
+          rows == 2 && cols == 1 && tag == RPN_T_COMPLEX);
+    CHECK(rpn_array_at(&v, 0, 0, &x) == RPN_OK && x.tag == RPN_T_COMPLEX &&
+          x.u.c.re == 7.0 && x.u.c.im == 0.0);
+    CHECK(rpn_array_at(&v, 2, 0, &x) == RPN_E_BAD_ARG);
+    CHECK(rpn_array_at(&v, 1, 1, &x) == RPN_E_BAD_ARG);
+    CHECK(rpn_value_vector(c, 1, &v, &x) == RPN_E_TYPE);
+    CHECK(rpn_push(b, &v) == RPN_E_BAD_ARG && rpn_depth(b) == 0);
+    CHECK(rpn_value_retain(b, &v, &x) == RPN_E_BAD_ARG);
+    m.fail_at = m.calls + 1;
+    CHECK(rpn_push(c, &v) == RPN_E_NOMEM && rpn_depth(c) == 0);
+    CHECK(rpn_push(c, &v) == RPN_OK);
+    rpn_value_release(&v);
+    CHECK(v.tag == RPN_T_INT && v.u.i == 0);
+    CHECK(rpn_peek(c, 0, &borrow) == RPN_OK);
+    calls = m.calls;
+    frees = m.frees;
+    CHECK(rpn_value_retain(c, &borrow, &owned) == RPN_OK);
+    CHECK(rpn_push(c, &borrow) == RPN_OK);
+    CHECK(run(c, "dup swap rollup rolldown drop") == RPN_OK);
+    CHECK(rpn_set_stack_max(c, 2) == RPN_OK);
+    CHECK(rpn_push(c, &owned) == RPN_E_STACK_OVERFLOW);
+    CHECK(run(c, "clear") == RPN_OK && m.calls == calls && m.frees == frees);
+    CHECK(rpn_array_at(&owned, 1, 0, &x) == RPN_OK &&
+          x.tag == RPN_T_COMPLEX && x.u.c.re == -2.0 && x.u.c.im == 3.0);
+    rpn_value_release(&owned);
+    CHECK(m.frees == frees + 2);
+    items[1] = rpn_value_real(1e308 * 10);
+    CHECK(rpn_value_vector(c, 2, items, &v) == RPN_E_REAL_OVERFLOW);
+    rpn_free(b);
+    rpn_free(c);
+    CHECK(m.allocs == m.frees && other.allocs == other.frees);
+}
+
+/* Inspect the actual stack and element type independently of formatting. */
+static int element(rpn_ctx_t *c, size_t level, size_t i, double re, double im,
+                   rpn_tag_t type)
+{
+    rpn_value_t v, x;
+
+    if (rpn_peek(c, level, &v) || rpn_array_at(&v, i, 0, &x) || x.tag != type) {
+        return 0;
+    }
+    return type == RPN_T_REAL ? near(x.u.r, re) :
+           near(x.u.c.re, re) && near(x.u.c.im, im);
+}
+
+static void test_vector_input(void)
+{
+    mock_t m;
+    rpn_ctx_t *c = make(&m);
+    char tok[2];
+    const char *p = "[1]";
+    int i, calls;
+
+    CHECK(rpn_next_token(&p, tok, 2) == 1 && !strcmp(tok, "["));
+    CHECK(rpn_next_token(&p, tok, 2) == 1 && !strcmp(tok, "1"));
+    CHECK(rpn_next_token(&p, tok, 2) == 1 && !strcmp(tok, "]"));
+    CHECK(run(c, "1 2 3 3 vector [1 2 3]") == RPN_OK && rpn_depth(c) == 2);
+    for (i = 0; i < 3; i++) {
+        CHECK(element(c, 0, i, i + 1, 0, RPN_T_REAL));
+        CHECK(element(c, 1, i, i + 1, 0, RPN_T_REAL));
+    }
+    CHECK(run(c, "clear 9 [1 # comment") == RPN_OK && rpn_in_program(c));
+    CHECK(rpn_host_command(c) == RPN_HOST_GROUP && top_is_int(c, 9));
+    CHECK(run(c, "(2,3)]") == RPN_OK && !rpn_in_program(c));
+    CHECK(element(c, 0, 0, 1, 0, RPN_T_COMPLEX));
+    CHECK(element(c, 0, 1, 2, 3, RPN_T_COMPLEX));
+    CHECK(run(c, "clear 1 x=0? [2 3] 4") == RPN_OK &&
+          top_is_int(c, 4) && rpn_depth(c) == 2);
+    CHECK(run(c, "clear function { vec 1 x=0? [8] drop [3 4] } vec") == RPN_OK);
+    CHECK(rpn_depth(c) == 1 && element(c, 0, 1, 4, 0, RPN_T_REAL));
+    CHECK(run(c, "clear 17 [3 dup]") == RPN_E_BAD_ARG && top_is_int(c, 17));
+    CHECK(run(c, "[12") == RPN_OK && rpn_end_input(c) == RPN_E_PROGRAM);
+    CHECK(!rpn_in_program(c) && top_is_int(c, 17));
+    CHECK(run(c, "function { repair [3 bad") == RPN_E_BAD_ARG);
+    CHECK(run(c, "[9] } repair") == RPN_OK && element(c, 0, 0, 9, 0, RPN_T_REAL));
+    CHECK(run(c, "clear function { short [1 2 3] } 2 steplimit short") ==
+          RPN_E_STEP_LIMIT);
+    CHECK(!rpn_in_program(c) && rpn_depth(c) == 0);
+    CHECK(run(c, "100 steplimit short") == RPN_OK &&
+          element(c, 0, 2, 3, 0, RPN_T_REAL));
+    rpn_free(c);
+    CHECK(m.allocs == m.frees);
+    CHECK(fails_with("1 2 3 vector", RPN_E_STACK_UNDERFLOW, 3));
+    CHECK(fails_with("0 vector", RPN_E_BAD_ARG, 1));
+    CHECK(fails_with("1.5 vector", RPN_E_TYPE, 1));
+    CHECK(fails_with("[1] 1 vector", RPN_E_TYPE, 2));
+    CHECK(fails_with("[1 1e999]", RPN_E_REAL_OVERFLOW, 0));
+    CHECK(fails_with("7 []", RPN_E_BAD_ARG, 1));
+    CHECK(fails_with("7 ]", RPN_E_BAD_ARG, 1));
+    CHECK(shows("7 [[1]]", "[[1]]"));
+
+    c = make(&m);
+    CHECK(rpn_set_stack_max(c, 1) == RPN_OK && rpn_set_array_max(c, 3) == RPN_OK);
+    CHECK(run(c, "[1 2 3 4]") == RPN_E_BAD_ARG && !rpn_depth(c));
+    CHECK(run(c, "[1 2 3]") == RPN_OK && element(c, 0, 2, 3, 0, RPN_T_REAL));
+    CHECK(run(c, "[4]") == RPN_E_STACK_OVERFLOW && rpn_depth(c) == 1);
+    rpn_free(c);
+    CHECK(m.allocs == m.frees);
+
+    /* Include scratch growth, construction and the first stack allocation. */
+    calls = 0;
+    for (i = 0; i <= calls; i++) {
+        c = make(&m);
+        m.fail_at = i ? m.calls + i : 0;
+        if (!i) {
+            calls = m.calls;
+            CHECK(run(c, "[1 2 3 4 5 6 7 8 9]") == RPN_OK);
+            calls = m.calls - calls;
+        } else {
+            CHECK(run(c, "[1 2 3 4 5 6 7 8 9]") == RPN_E_NOMEM);
+            CHECK(!rpn_in_program(c) && !rpn_depth(c));
+            CHECK(run(c, "[2]") == RPN_OK && element(c, 0, 0, 2, 0, RPN_T_REAL));
+        }
+        rpn_free(c);
+        CHECK(m.allocs == m.frees);
+    }
+}
+
+/* A host with room for the doubles but no equally long table of tagged
+ * values. The last element of the second literal forces late promotion. */
+static void test_vector_capacity(void)
+{
+    mock_t m;
+    rpn_ctx_t *c = make(&m);
+    int i, pass, rc;
+
+    for (pass = 0; pass < 2; pass++) {
+        m.max_block = (pass + 1) * 1024 * sizeof(double);
+        rc = run(c, "clear [3");
+        for (i = 1; i < 1023 && rc == RPN_OK; i++) {
+            rc = run(c, "5");
+        }
+        CHECK(rc == RPN_OK);
+        if (rc == RPN_OK) {
+            CHECK(run(c, pass ? "(2,1)]" : "2]") == RPN_OK);
+            CHECK(element(c, 0, 0, 3, 0, pass ? RPN_T_COMPLEX : RPN_T_REAL));
+            CHECK(element(c, 0, 1022, 5, 0, pass ? RPN_T_COMPLEX : RPN_T_REAL));
+            CHECK(element(c, 0, 1023, 2, pass, pass ? RPN_T_COMPLEX : RPN_T_REAL));
+        }
+    }
+    rpn_free(c);
+    CHECK(m.allocs == m.frees);
+}
+
+static void test_vector_format(void)
+{
+    mock_t m;
+    rpn_ctx_t *c = make(&m);
+    rpn_value_t v;
+    char buf[RPN_FORMAT_MAX];
+
+    CHECK(run(c, "[1 2 3]") == RPN_OK && rpn_peek(c, 0, &v) == RPN_OK);
+    CHECK(rpn_format_sized(c, &v, NULL, 0) == 8);
+    buf[7] = '!';
+    CHECK(rpn_format_sized(c, &v, buf, 7) == 8 &&
+          !strcmp(buf, "[1 2 3") && buf[7] == '!');
+    CHECK(rpn_format_sized(c, &v, buf, 8) == 8 && !strcmp(buf, "[1 2 3]"));
+    CHECK(rpn_format(c, &v, buf, sizeof buf) == 0 && !strcmp(buf, "[1 2 3]"));
+    CHECK(shows("[1 (2,3)]", "[(1,0) (2,3)]"));
+    CHECK(shows("2 fix [1 -3.25]", "[1.00 -3.25]"));
+    CHECK(shows("1 sci [2]", "[2.0e+00]"));
+    CHECK(shows("1 eng [2000]", "[2.0e3]"));
+    c->env.out = m_out;
+    CHECK(run(c, "clear 10 fix [1 2 3 4 5 6 7 8 9 10 11 12 13 14 15] "
+                 "store { longvec }") == RPN_OK);
+    m.fail_at = m.calls + 1;
+    CHECK(run(c, "view { longvec }") == RPN_E_NOMEM && !m.output[0]);
+    CHECK(run(c, "view { longvec }") == RPN_OK);
+    CHECK(strstr(m.output, "longvec = [1.0000000000 ") == m.output);
+    CHECK(strstr(m.output, " 15.0000000000]\n") != NULL);
+    rpn_free(c);
+    CHECK(m.allocs == m.frees);
+}
+
+static void test_vector_math(void)
+{
+    mock_t m;
+    rpn_ctx_t *c = make(&m);
+    rpn_value_t v;
+
+    CHECK(evals_real("[1 2 3] [4 5 6] dot", 32.0));
+    CHECK(evals_real("[1 2 3] [4 5 6] *", 32.0));
+    CHECK(evals_cx("[(1,2) 3] [4 (0,1)] dot", 4, -5));
+    CHECK(evals_cx("[(1,2) 3] dup *", 14, 0));
+    CHECK(evals_cx("[(0,1)] [1] *", 0, -1));
+    CHECK(shows("[1 0 0] [0 1 0] cross", "[0 0 1]"));
+    CHECK(shows("[0 1 0] [(0,1) 0 0] cross", "[(0,0) (0,0) (0,-1)]"));
+    CHECK(evals_real("[3 4] norm", 5));
+    CHECK(evals_real("[(3,4) 12] norm", 13));
+    CHECK(evals_real("[3e200 4e200] norm 1e200 /", 5));
+    CHECK(shows("[1 2] [2 (3,1)] -", "[(-1,0) (-1,-1)]"));
+    CHECK(shows("[1 2] (1,1) *", "[(1,1) (2,2)]"));
+    CHECK(shows("[2 4] 2 /", "[1 2]"));
+    CHECK(run(c, "[1 2 3] dup 2 *") == RPN_OK && rpn_depth(c) == 2);
+    CHECK(element(c, 1, 2, 3, 0, RPN_T_REAL) && element(c, 0, 2, 6, 0, RPN_T_REAL));
+    CHECK(run(c, "lastx") == RPN_OK && top_is_int(c, 2));
+    CHECK(run(c, "clear 2 [7 8] * drop [4 5] dup store { a } [1] -") == RPN_E_BAD_ARG);
+    CHECK(run(c, "store- { a }") == RPN_E_BAD_ARG);
+    CHECK(run(c, "a lastx") == RPN_OK && rpn_depth(c) == 4);
+    CHECK(element(c, 0, 1, 8, 0, RPN_T_REAL) && element(c, 1, 1, 5, 0, RPN_T_REAL));
+    CHECK(element(c, 2, 0, 1, 0, RPN_T_REAL) && element(c, 3, 0, 4, 0, RPN_T_REAL));
+    CHECK(run(c, "clear a [3 4] store+ { a } a clearvars") == RPN_OK);
+    CHECK(element(c, 1, 0, 4, 0, RPN_T_REAL) && element(c, 0, 0, 7, 0, RPN_T_REAL));
+    CHECK(run(c, "clear [1 1e308] 2 *") == RPN_E_REAL_OVERFLOW);
+    CHECK(top_is_int(c, 2) && element(c, 1, 0, 1, 0, RPN_T_REAL));
+    CHECK(run(c, "clear [1 2 3 4 5 6 7 8 9] unpack") == RPN_OK);
+    CHECK(rpn_depth(c) == 10 && top_is_int(c, 9));
+    CHECK(rpn_peek(c, 9, &v) == RPN_OK && v.tag == RPN_T_REAL && v.u.r == 1);
+    CHECK(run(c, "vector") == RPN_OK && element(c, 0, 8, 9, 0, RPN_T_REAL));
+    CHECK(rpn_set_stack_max(c, 3) == RPN_OK);
+    CHECK(run(c, "clear [5 7 9] unpack") == RPN_E_STACK_OVERFLOW);
+    CHECK(rpn_depth(c) == 1 && element(c, 0, 1, 7, 0, RPN_T_REAL));
+    rpn_free(c);
+    CHECK(m.allocs == m.frees);
+    CHECK(evals_int("[5 7 9] rows", 3));
+    CHECK(evals_int("[5 7 9] cols", 1));
+    CHECK(evals_int("[5 7 9] size", 3));
+    CHECK(evals_real("[5 7 9] 0 at", 5));
+    CHECK(evals_cx("[1 (2,3)] 1 at", 2, 3));
+    CHECK(fails_with("[5 7 9] 3 at", RPN_E_BAD_ARG, 2));
+    CHECK(fails_with("[5] -1 at", RPN_E_BAD_ARG, 2));
+    CHECK(fails_with("[5] 0.0 at", RPN_E_TYPE, 2));
+    CHECK(fails_with("[1] [1 2] dot", RPN_E_BAD_ARG, 2));
+    CHECK(fails_with("[1 2] dup cross", RPN_E_BAD_ARG, 2));
+    CHECK(fails_with("[1] 3 dot", RPN_E_TYPE, 2));
+    CHECK(fails_with("2 [1] dot", RPN_E_TYPE, 2));
+    CHECK(fails_with("2 3 cross", RPN_E_TYPE, 2));
+    CHECK(shows("[1 0 0] [0 1 0] cross lastx", "[0 1 0]"));
+    CHECK(fails_with("[1] 3 +", RPN_E_TYPE, 2));
+    CHECK(fails_with("2 [1] /", RPN_E_TYPE, 2));
+    CHECK(fails_with("[1] 0 /", RPN_E_DIV_ZERO, 2));
+    CHECK(fails_with("[1] 2 pow", RPN_E_TYPE, 2));
+    CHECK(fails_with("[1] fix", RPN_E_TYPE, 1));
+    CHECK(fails_with("[1] [2] x=y?", RPN_E_TYPE, 2));
+}
+
+static void test_vector_lifetimes(void)
+{
+    mock_t m;
+    rpn_ctx_t *c = make(&m);
+    rpn_value_t v, alias;
+    int calls;
+
+    CHECK(run(c, "[1 2]") == RPN_OK && rpn_peek(c, 0, &v) == RPN_OK);
+    CHECK(rpn_value_retain(c, &v, &alias) == RPN_OK);
+    calls = m.calls;
+    rpn_val_copy(&alias, &alias);
+    rpn_val_move(&alias, &alias);
+    rpn_val_copy(&alias, &v);
+    CHECK(m.calls == calls);
+    CHECK(run(c, "clear") == RPN_OK && rpn_push(c, &alias) == RPN_OK);
+    rpn_value_release(&alias);
+    CHECK(run(c, "dup dup dup dup dup dup dup dup rollup rolldown swap") == RPN_OK);
+    CHECK(rpn_depth(c) == 9 && element(c, 8, 1, 2, 0, RPN_T_REAL));
+    CHECK(run(c, "store { v } clear v 4 store { v } clearvars") == RPN_OK);
+    CHECK(element(c, 0, 0, 1, 0, RPN_T_REAL));
+    CHECK(run(c, "function { inner local { a } a [5 6] local { a } a } "
+                 "function { outer local { a } a inner a } outer") == RPN_OK);
+    CHECK(element(c, 2, 0, 1, 0, RPN_T_REAL) && element(c, 1, 0, 5, 0, RPN_T_REAL));
+    CHECK(element(c, 0, 1, 2, 0, RPN_T_REAL));
+    CHECK(run(c, "clear function { bad local { a } a 0 / } [3 4] bad") ==
+          RPN_E_DIV_ZERO);
+    CHECK(rpn_depth(c) == 2 && element(c, 1, 1, 4, 0, RPN_T_REAL));
+    CHECK(run(c, "clear function { spin local { a } a spin } "
+                 "10 calllimit [3 4] spin") == RPN_E_CALL_DEPTH);
+    CHECK(rpn_depth(c) == 1 && element(c, 0, 0, 3, 0, RPN_T_REAL));
+    CHECK(run(c, "5 steplimit spin") == RPN_E_STEP_LIMIT);
+    CHECK(run(c, "clear [9] dup store { v } dup norm lastx [1") == RPN_OK);
+    CHECK(element(c, 0, 0, 9, 0, RPN_T_REAL));
+    rpn_free(c);
+    CHECK(m.allocs == m.frees);
+}
+
+/* Count attempts after setup, then fail each allocation in a fresh run.
+ * The comparison operands, variable and saved top have distinct values. */
+static void test_vector_failures(void)
+{
+    static const char *ops[] = {
+        "+", "-", "cross", "store+ { a }", "store- { a }",
+        "*", "/", "store* { a }", "store/ { a }"
+    };
+    size_t i;
+    int fail, calls, before, live;
+    mock_t m;
+    rpn_ctx_t *c;
+
+    for (i = 0; i < sizeof ops / sizeof ops[0]; i++) {
+        int scale = strpbrk(ops[i], "*/") != NULL;
+
+        calls = 0;
+        for (fail = 0; fail <= calls; fail++) {
+            c = make(&m);
+            CHECK(run(c, "[7 8] norm drop [4 5 6] dup store { a }") == RPN_OK);
+            CHECK(run(c, scale ? "2" : "[1 2 3]") == RPN_OK);
+            before = m.calls;
+            live = m.allocs - m.frees;
+            if (fail == 0) {
+                CHECK(run(c, ops[i]) == RPN_OK);
+                calls = m.calls - before;
+                CHECK(calls > 0);
+            } else {
+                m.fail_at = before + fail;
+                CHECK(run(c, ops[i]) == RPN_E_NOMEM && m.nerrors == 1);
+                CHECK(m.allocs - m.frees == live && rpn_depth(c) == 2);
+                CHECK(scale ? top_is_int(c, 2) : element(c, 0, 2, 3, 0, RPN_T_REAL));
+                CHECK(element(c, 1, 2, 6, 0, RPN_T_REAL));
+                CHECK(run(c, "a lastx") == RPN_OK);
+                CHECK(element(c, 1, 0, 4, 0, RPN_T_REAL));
+                CHECK(element(c, 0, 0, 7, 0, RPN_T_REAL));
+                CHECK(run(c, "drop drop") == RPN_OK && run(c, ops[i]) == RPN_OK);
+            }
+            rpn_free(c);
+            CHECK(m.allocs == m.frees);
+        }
+    }
+
+    c = make(&m);
+    CHECK(run(c, "[1 2 3 4 5 6 7 8 9]") == RPN_OK);
+    m.fail_at = m.calls + 1;
+    CHECK(run(c, "unpack") == RPN_E_NOMEM && rpn_depth(c) == 1);
+    CHECK(element(c, 0, 8, 9, 0, RPN_T_REAL));
+    CHECK(run(c, "unpack") == RPN_OK && top_is_int(c, 9));
+    for (fail = 1; fail <= 2; fail++) {
+        m.fail_at = m.calls + fail;
+        CHECK(run(c, "vector") == RPN_E_NOMEM && rpn_depth(c) == 10);
+        CHECK(top_is_int(c, 9));
+    }
+    CHECK(run(c, "vector") == RPN_OK && element(c, 0, 8, 9, 0, RPN_T_REAL));
+    rpn_free(c);
+    CHECK(m.allocs == m.frees);
+}
+
+static void test_matrix_api(void)
+{
+    mock_t m, other;
+    rpn_ctx_t *c = make(&m), *b = make(&other);
+    rpn_value_t items[4], v, x, saved;
+    rpn_tag_t type;
+    size_t rows, cols;
+    int i, before;
+
+    for (i = 0; i < 4; i++) {
+        items[i] = rpn_value_int(i + 1);
+    }
+    items[3] = rpn_value_complex(4, -1);
+    v = rpn_value_int(17);
+    before = m.calls;
+    CHECK(rpn_value_matrix(c, 0, 1, items, &v) == RPN_E_BAD_ARG);
+    CHECK(rpn_value_matrix(c, 1, 0, items, &v) == RPN_E_BAD_ARG);
+    CHECK(rpn_value_matrix(c, (size_t)-1, 2, items, &v) == RPN_E_BAD_ARG);
+    CHECK(rpn_value_matrix(c, 33, 32, items, &v) == RPN_E_BAD_ARG);
+    CHECK(m.calls == before);
+    for (i = 1; i <= 2; i++) {
+        m.fail_at = m.calls + i;
+        CHECK(rpn_value_matrix(c, 2, 2, items, &v) == RPN_E_NOMEM);
+        CHECK(v.tag == RPN_T_INT && v.u.i == 17);
+    }
+    CHECK(rpn_value_matrix(c, 2, 2, items, &v) == RPN_OK);
+    items[3] = rpn_value_int(0);
+    CHECK(v.tag == RPN_T_MATRIX);
+    CHECK(rpn_array_shape(&v, &rows, &cols, &type) == RPN_OK &&
+          rows == 2 && cols == 2 && type == RPN_T_COMPLEX);
+    CHECK(rpn_push(b, &v) == RPN_E_BAD_ARG);
+    CHECK(rpn_value_retain(b, &v, &x) == RPN_E_BAD_ARG);
+    CHECK(rpn_push(c, &v) == RPN_OK);
+    rpn_value_release(&v);
+    CHECK(rpn_peek(c, 0, &v) == RPN_OK);
+    CHECK(rpn_value_retain(c, &v, &saved) == RPN_OK);
+    CHECK(run(c, "dup store { a } dup + clear clearvars") == RPN_OK);
+    CHECK(rpn_array_at(&saved, 1, 1, &x) == RPN_OK &&
+          x.tag == RPN_T_COMPLEX && x.u.c.re == 4 && x.u.c.im == -1);
+    CHECK(rpn_array_at(&saved, 0, 2, &x) == RPN_E_BAD_ARG && x.u.c.re == 4);
+    rpn_value_release(&saved);
+    rpn_free(c);
+    rpn_free(b);
+    CHECK(m.allocs == m.frees && other.allocs == other.frees);
+}
+
+static void test_matrix_input(void)
+{
+    mock_t m;
+    rpn_ctx_t *c = make(&m);
+    rpn_value_t v;
+    char buf[16];
+
+    CHECK(shows("1 2 3 4 5 6 2 3 matrix", "[[1 2 3][4 5 6]]"));
+    CHECK(shows("[[1 2][3 4]] unpack matrix", "[[1 2][3 4]]"));
+    CHECK(shows("[[1][(2,3)]]", "[[(1,0)][(2,3)]]"));
+    CHECK(evals_real("[[1 2 3][4 5 6]] 1 2 at", 6));
+    CHECK(evals_cx("[[1 (2,3)]] 0 0 at", 1, 0));
+    CHECK(evals_int("[[1 2 3][4 5 6]] rows", 2));
+    CHECK(evals_int("[[1 2 3][4 5 6]] cols", 3));
+    CHECK(evals_int("[[1 2 3][4 5 6]] size -", -1));
+    CHECK(fails_with("[[1]] 1 0 at", RPN_E_BAD_ARG, 3));
+    CHECK(fails_with("[[1]] 0 -1 at", RPN_E_BAD_ARG, 3));
+    CHECK(fails_with("[[1]] 0 at", RPN_E_STACK_UNDERFLOW, 2));
+    CHECK(fails_with("[[1]] 0.0 0 at", RPN_E_TYPE, 3));
+    CHECK(fails_with("1 2 2 matrix", RPN_E_STACK_UNDERFLOW, 3));
+    CHECK(fails_with("1 0 2 matrix", RPN_E_BAD_ARG, 3));
+    CHECK(fails_with("1 2 2.0 matrix", RPN_E_TYPE, 3));
+    CHECK(fails_with("7 [[1 2][3]]", RPN_E_BAD_ARG, 1));
+    CHECK(fails_with("7 [[1] 2]", RPN_E_BAD_ARG, 1));
+    CHECK(fails_with("7 [1 [2]]", RPN_E_BAD_ARG, 1));
+    CHECK(fails_with("7 [[[1]]]", RPN_E_BAD_ARG, 1));
+    CHECK(fails_with("7 [[]]", RPN_E_BAD_ARG, 1));
+    CHECK(run(c, "7 [[1 2]") == RPN_OK && rpn_in_literal(c) && top_is_int(c, 7));
+    CHECK(rpn_end_input(c) == RPN_E_PROGRAM && top_is_int(c, 7));
+    CHECK(rpn_cancel_literal(c) == 0);
+    CHECK(run(c, "function { recoverrow 3 [[4 5") == RPN_OK);
+    CHECK(rpn_cancel_literal(c) == 2 && rpn_in_program(c));
+    CHECK(run(c, "2 + } recoverrow") == RPN_OK && top_is_int(c, 5));
+    CHECK(run(c, "[1 2") == RPN_OK && rpn_cancel_literal(c) == 1);
+    CHECK(!rpn_in_program(c) && top_is_int(c, 5));
+    CHECK(run(c, "clear 1 x=0? [[1 2][3 4]] 9") == RPN_OK && rpn_depth(c) == 2);
+    CHECK(run(c, "clear function { mat [[1 2][3") == RPN_OK);
+    CHECK(run(c, "4]] } mat") == RPN_OK && rpn_depth(c) == 1);
+    if (rpn_peek(c, 0, &v) == RPN_OK) {
+        CHECK(v.tag == RPN_T_MATRIX);
+        CHECK(rpn_format_sized(c, &v, NULL, 0) == 13);
+        CHECK(rpn_format_sized(c, &v, buf, 13) == 13 && !strcmp(buf, "[[1 2][3 4]]"));
+        CHECK(rpn_format_sized(c, &v, buf, 12) == 13 && !strcmp(buf, "[[1 2][3 4]"));
+    }
+    CHECK(rpn_set_stack_max(c, 1) == RPN_OK);
+    CHECK(run(c, "size") == RPN_E_STACK_OVERFLOW && rpn_depth(c) == 1);
+    CHECK(run(c, "unpack") == RPN_E_STACK_OVERFLOW && rpn_depth(c) == 1);
+    CHECK(rpn_set_array_max(c, 3) == RPN_OK);
+    CHECK(run(c, "clear mat") == RPN_E_BAD_ARG && !rpn_depth(c));
+    CHECK(run(c, "[[1 2 3]]") == RPN_OK);
+    rpn_free(c);
+    CHECK(m.allocs == m.frees);
+}
+
+static void test_matrix_math(void)
+{
+    CHECK(shows("[[1 2 3][4 5 6]] transpose", "[[1 4][2 5][3 6]]"));
+    CHECK(shows("[1 2 3] transpose", "[[1 2 3]]"));
+    CHECK(shows("[[(1,2) 3]] transpose", "[[(1,2)][(3,0)]]"));
+    CHECK(shows("[[1 2][3 4]] dup + [[1 1][1 1]] -", "[[1 3][5 7]]"));
+    CHECK(shows("2 [[1 2][3 4]] * 4 /", "[[0.5 1][1.5 2]]"));
+    CHECK(shows("[[1 2 3][4 5 6]] [[7 8][9 10][11 12]] *", "[[58 64][139 154]]"));
+    CHECK(shows("[[1 2 3][4 5 6]] [1 0 -1] *", "[-2 -2]"));
+    CHECK(shows("[1 2] [[3 4]] *", "[[3 4][6 8]]"));
+    CHECK(shows("[[(0,1) 2]] [[1][(0,1)]] *", "[[(0,3)]]"));
+    CHECK(shows("[[1 2 3][4 5 6]] 3 identity *", "[[1 2 3][4 5 6]]"));
+    CHECK(shows("[[1 2]] store { m } [[3][4]] store* { m } m", "[[11]]"));
+    CHECK(evals_real("[[3 0][0 4]] norm", 5));
+    CHECK(fails_with("[[1 2]] [[3 4]] *", RPN_E_BAD_ARG, 2));
+    CHECK(fails_with("[1 2] [[3][4]] *", RPN_E_BAD_ARG, 2));
+    CHECK(fails_with("[[1 2]] [[3][4]] +", RPN_E_BAD_ARG, 2));
+    CHECK(fails_with("[[1]] [2] +", RPN_E_TYPE, 2));
+    CHECK(fails_with("[[1]] [2] dot", RPN_E_TYPE, 2));
+    CHECK(fails_with("[[1]] 0 /", RPN_E_DIV_ZERO, 2));
+    CHECK(fails_with("33 identity", RPN_E_BAD_ARG, 1));
+    CHECK(fails_with("[[1e308]] [[2]] *", RPN_E_REAL_OVERFLOW, 2));
+}
+
+static void test_matrix_systems(void)
+{
+    CHECK(evals_real("[[0 2][1 3]] det", -2));
+    CHECK(evals_real("[[1 2 3][0 1 4][5 6 0]] det", 1));
+    CHECK(evals_cx("[[(0,1) 0][0 2]] det", 0, 2));
+    CHECK(evals_exact("[[(1e308,1e-30)]] det im", 1e-30));
+    CHECK(evals_exact("[[(1e-30,1e308)]] det re", 1e-30));
+    CHECK(evals_exact("[[(1e308,5e-324)]] det im", strtod("5e-324", NULL)));
+    CHECK(evals_real("[[(1e200,1e-200) 0][0 1e100]] det im 1e100 *", 1));
+    CHECK(evals_real("[[(1e200,1e-200) 0][0 (0,1e100)]] det re 1e100 *", -1));
+    CHECK(evals_cx("[[(1,1) 0][0 (1,-1)]] det", 2, 0));
+    CHECK(evals_real("[[1e200 0 0][0 1e200 0][0 0 1e-200]] det 1e200 /", 1));
+    CHECK(fails_with("[[1e200 0][0 1e200]] det", RPN_E_REAL_OVERFLOW, 1));
+    CHECK(shows("[[0 2][1 3]] inverse", "[[-1.5 1][0.5 0]]"));
+    CHECK(shows("[[0 2][1 3]] dup inverse *", "[[1 0][0 1]]"));
+    CHECK(shows("[[0 2][1 3]] [4 7] solve", "[1 2]"));
+    CHECK(shows("[[0 2][1 3]] dup [4 7] solve *", "[4 7]"));
+    CHECK(shows("[[(0,1) 0][0 2]] [(0,2) 6] solve", "[(2,0) (3,0)]"));
+    CHECK(shows("[[2]] [(2,4)] solve", "[(1,2)]"));
+    CHECK(evals_cx("[[0 (0,1)][2 1]] dup inverse * 0 0 at", 1, 0));
+    CHECK(evals_cx("[[0 (0,1)][2 1]] [1 2] solve 0 at", 1, 0.5));
+    CHECK(evals_real("[[1e200 0][0 1e200]] [1e200 1e200] solve 1 at", 1));
+    /* Dividing the zero residual by the negative pivot gives -0. */
+    CHECK(shows("[[1 1][1 -1]] [1 1] solve", "[1 -0]"));
+    CHECK(shows("[[1e308 1e308][1e308 -1e308]] [1e308 1e308] solve", "[1 -0]"));
+    CHECK(shows("[[1e308 1e308][1e308 -1e308]] [1e308 -1e308] solve", "[0 1]"));
+    CHECK(shows("[[1e308 -1e308][0 1]] [1e308 1] solve", "[2 1]"));
+    CHECK(evals_real("[[1e308 -1e308][0 1]] [0 1e100] solve 0 at 1e100 /", 1));
+    CHECK(evals_cx("[[(0,1e308) 1e308][(0,1e308) -1e308]] [1e308 1e308] solve 0 at", 0, -1));
+    CHECK(evals_real("[[1e308 1e308][1e308 -1e308]] inverse 1 1 at 1e308 *", -0.5));
+    CHECK(evals_real("[[1e308 1e308 0][1e308 -1e308 0][0 0 1e-309]] det 1e307 /", -2));
+    CHECK(fails_with("[[1e-308]] [2] solve", RPN_E_REAL_OVERFLOW, 2));
+    CHECK(evals_real("[[1e-20 1][1 1]] [1 2] solve 0 at", 1));
+    CHECK(fails_with("[[1 2][2 4]] det", RPN_E_DOMAIN, 1));
+    CHECK(fails_with("[[1 2][2 4]] inverse", RPN_E_DOMAIN, 1));
+    CHECK(fails_with("[[1 2][2 4]] [1 2] solve", RPN_E_DOMAIN, 2));
+    CHECK(fails_with("[[1 2 3][4 5 6][7 8 9]] det", RPN_E_DOMAIN, 1));
+    CHECK(fails_with("[[1 2 3][4 5 6][7 8 9]] inverse", RPN_E_DOMAIN, 1));
+    CHECK(fails_with("[[1 2 3][4 5 6][7 8 9]] [1 0 1] solve", RPN_E_DOMAIN, 2));
+    CHECK(evals_real("[[1 0][0 1e-30]] [1 2e-30] solve 1 at", 2));
+    CHECK(evals_real("[[1 1e20][0 1]] det", 1));
+    CHECK(fails_with("[[1 2]] inverse", RPN_E_BAD_ARG, 1));
+    CHECK(fails_with("[[1 2]] det", RPN_E_BAD_ARG, 1));
+    CHECK(fails_with("[[1]] [1 2] solve", RPN_E_BAD_ARG, 2));
+    CHECK(fails_with("[1] det", RPN_E_TYPE, 1));
+}
+
+static int level_shows(rpn_ctx_t *c, size_t level, const char *want)
+{
+    char buf[RPN_FORMAT_MAX];
+    rpn_value_t v;
+
+    return rpn_peek(c, level, &v) == RPN_OK &&
+           rpn_format(c, &v, buf, sizeof buf) == 0 && !strcmp(buf, want);
+}
+
+/* The third row is the sum of the first two. Roundoff after pivoting
+ * must not turn it into an independent equation. */
+static void test_dependent_rows(void)
+{
+    const char *matrix = "[[-9 -7 3][3 3 9][-6 -4 12]]";
+    mock_t m;
+    rpn_ctx_t *c = make(&m);
+
+    CHECK(run(c, "[7] norm drop") == RPN_OK && run(c, matrix) == RPN_OK);
+    CHECK(run(c, "det") == RPN_E_DOMAIN && level_shows(c, 0, matrix));
+    CHECK(run(c, "inverse") == RPN_E_DOMAIN && level_shows(c, 0, matrix));
+    CHECK(run(c, "[0 0 1] solve") == RPN_E_DOMAIN && rpn_depth(c) == 2);
+    CHECK(level_shows(c, 0, "[0 0 1]") && level_shows(c, 1, matrix));
+    CHECK(run(c, "lastx") == RPN_OK && level_shows(c, 0, "[7]"));
+    rpn_free(c);
+    CHECK(m.allocs == m.frees);
+    CHECK(fails_with("[[5 -6 0][-6 7 -8][-1 1 -8]] det", RPN_E_DOMAIN, 1));
+    CHECK(fails_with("[[-8 -9 -1][-4 -8 1][-12 -17 0]] inverse", RPN_E_DOMAIN, 1));
+    CHECK(fails_with("[[-9 -7 (0,3)][3 3 (0,9)][-6 -4 (0,12)]] det", RPN_E_DOMAIN, 1));
+    CHECK(evals_real("[[1 1][1 1.000000000001]] [2 2.000000000001] solve 1 at", 1));
+}
+
+/* Modulo two this dense matrix is the identity, so its determinant is
+ * odd. Increasing the configured size must not make it look singular. */
+static void test_dense_inverse(void)
+{
+    static rpn_value_t items[64 * 64];
+    unsigned long seed = 42;
+    rpn_value_t a;
+    size_t i;
+    mock_t m;
+    rpn_ctx_t *c = make(&m);
+
+    for (i = 0; i < 64 * 64; i++) {
+        seed = (1664525UL * seed + 1013904223UL) & 0xffffffffUL;
+        items[i] = rpn_value_int(2L * ((long)(seed % 19) - 9) + (i % 65 == 0));
+    }
+    CHECK(rpn_set_array_max(c, 64 * 64) == RPN_OK);
+    CHECK(rpn_value_matrix(c, 64, 64, items, &a) == RPN_OK);
+    CHECK(rpn_push(c, &a) == RPN_OK);
+    rpn_value_release(&a);
+    CHECK(run(c, "dup inverse * 64 identity - norm") == RPN_OK);
+    CHECK(top_is_real(c, 0));
+    rpn_free(c);
+    CHECK(m.allocs == m.frees);
+}
+
+/* Compare each output to a scalar command run on a separate calculator.
+ * The retained input must also survive as LASTX, with its original shape. */
+static void check_map(const char *mode, const char *literal, const char *op)
+{
+    mock_t m, ref;
+    rpn_ctx_t *c = make(&m), *s = make(&ref);
+    rpn_value_t input, saved, output, x, y;
+    rpn_tag_t type, expected = RPN_T_REAL;
+    size_t rows, cols, nr, nc, i, j;
+    cx_t got, want;
+    int rc;
+
+    CHECK(run(c, mode) == RPN_OK && run(s, mode) == RPN_OK);
+    CHECK(run(c, literal) == RPN_OK && rpn_peek(c, 0, &input) == RPN_OK);
+    CHECK(rpn_value_retain(c, &input, &saved) == RPN_OK);
+    CHECK(rpn_array_shape(&saved, &rows, &cols, &type) == RPN_OK);
+    rc = run(c, op);
+    CHECK(rc == RPN_OK && rpn_depth(c) == 1);
+    if (rc != RPN_OK) {
+        printf("  %s %s %s returned %d\n", mode, literal, op, rc);
+    } else {
+        CHECK(rpn_peek(c, 0, &output) == RPN_OK && output.tag == saved.tag);
+        CHECK(rpn_array_shape(&output, &nr, &nc, &type) == RPN_OK);
+        CHECK(nr == rows && nc == cols);
+        for (i = 0; i < rows; i++) {
+            for (j = 0; j < cols; j++) {
+                CHECK(rpn_array_at(&saved, i, j, &x) == RPN_OK);
+                CHECK(rpn_push(s, &x) == RPN_OK && run(s, op) == RPN_OK);
+                CHECK(rpn_peek(s, 0, &x) == RPN_OK);
+                if (x.tag == RPN_T_COMPLEX) {
+                    expected = RPN_T_COMPLEX;
+                }
+                CHECK(rpn_array_at(&output, i, j, &y) == RPN_OK && y.tag == type);
+                rpn_to_cx(&x, &want);
+                rpn_to_cx(&y, &got);
+                CHECK(near(got.re, want.re) && near(got.im, want.im));
+            }
+        }
+        CHECK(type == expected);
+        CHECK(run(c, "lastx") == RPN_OK && level_shows(c, 0, literal));
+    }
+    rpn_value_release(&saved);
+    rpn_free(s);
+    rpn_free(c);
+    CHECK(m.allocs == m.frees && ref.allocs == ref.frees);
+}
+
+static void test_array_functions(void)
+{
+    static const char *ops[] = {
+        "inv", "abs", "sq", "exp", "ln", "log", "log2", "ln1p", "expm1",
+        "pow10", "pow2", "cos", "tan", "asin", "acos", "atan", "sinh",
+        "cosh", "tanh", "asinh", "acosh", "atanh", "re", "im", "conj",
+        "arg", "demote"
+    };
+    static const char *rounding[] = { "floor", "ceil", "round", "trunc", "fraction" };
+    size_t i;
+    mock_t m;
+    rpn_ctx_t *c = make(&m);
+
+    for (i = 0; i < sizeof ops / sizeof ops[0]; i++) {
+        check_map("degrees", "[0.5 2 -1.5]", ops[i]);
+        check_map("strict grads", "[[(0.5,0) (2,1)][(0,2) (3,-4)]]", ops[i]);
+    }
+    for (i = 0; i < sizeof rounding / sizeof rounding[0]; i++) {
+        check_map("radians", "[[-2.5 1.1 3][4 0 -0.5]]", rounding[i]);
+        CHECK(run(c, "clear [(1,0) (2,3)]") == RPN_OK);
+        CHECK(run(c, rounding[i]) == RPN_E_TYPE && level_shows(c, 0, "[(1,0) (2,3)]"));
+    }
+    check_map("degrees", "[0 2 1]", "asin");
+    check_map("strict", "[(1,0) (2,0)]", "demote");
+    CHECK(shows("[[1 2][4 8]] 1/x", "[[1 0.5][0.25 0.125]]"));
+    CHECK(shows("[[1 2][3 4]] x^2", "[[1 4][9 16]]"));
+    CHECK(fails_with("[1 0] inv", RPN_E_DIV_ZERO, 1));
+    CHECK(fails_with("degrees [0 90] tan", RPN_E_DOMAIN, 1));
+    CHECK(fails_with("[0 1000] exp", RPN_E_REAL_OVERFLOW, 1));
+    CHECK(fails_with("strict [[1 -1]] ln", RPN_E_DOMAIN, 1));
+    CHECK(fails_with("[(0.5,0) (1,0)] atanh", RPN_E_DOMAIN, 1));
+    /* ln(-1) widens the partial result before ln(0) fails. */
+    CHECK(run(c, "clear [9] norm drop [4 -1 0] ln") == RPN_E_DOMAIN);
+    CHECK(run(c, "lastx") == RPN_OK && level_shows(c, 0, "[9]"));
+    CHECK(level_shows(c, 1, "[4 -1 0]"));
+    CHECK(run(c, "drop function { roots sqrt } roots") == RPN_OK);
+    CHECK(level_shows(c, 0, "[(2,0) (0,1) (0,0)]"));
+    CHECK(fails_with("[1] [2] atan2", RPN_E_TYPE, 2));
+    rpn_free(c);
+    CHECK(m.allocs == m.frees);
+}
+
+static void test_array_map(void)
+{
+    static const char *ops[] = { "neg", "sqrt", "sin" };
+    mock_t m;
+    rpn_ctx_t *c = make(&m);
+    size_t i;
+
+    for (i = 0; i < sizeof ops / sizeof ops[0]; i++) {
+        check_map("degrees", "[4 -1]", ops[i]);
+        check_map("grads", "[[0 100 200][-1 2 3]]", ops[i]);
+        check_map("strict degrees", "[(1,2) (3,-4)]", ops[i]);
+        check_map("radians", "[[(1,0) (0,1) (-2,1)]]", ops[i]);
+    }
+    CHECK(shows("[4 -1] sqrt", "[(2,0) (0,1)]"));
+    CHECK(shows("degrees [0 90] sin", "[0 1]"));
+    CHECK(run(c, "[7] norm drop strict [4 -1] dup store { a } sqrt") == RPN_E_DOMAIN);
+    CHECK(m.nerrors == 1 && rpn_depth(c) == 1 && level_shows(c, 0, "[4 -1]"));
+    CHECK(run(c, "a lastx") == RPN_OK && level_shows(c, 0, "[7]"));
+    CHECK(level_shows(c, 1, "[4 -1]"));
+    CHECK(run(c, "drop drop lenient sqrt") == RPN_OK);
+    CHECK(level_shows(c, 0, "[(2,0) (0,1)]"));
+    CHECK(run(c, "clear strict [[4 9 1][0 1 -1]] sqrt") == RPN_E_DOMAIN);
+    CHECK(level_shows(c, 0, "[[4 9 1][0 1 -1]]"));
+    CHECK(rpn_set_array_max(c, 5) == RPN_OK && run(c, "neg") == RPN_E_BAD_ARG);
+    CHECK(rpn_set_array_max(c, 6) == RPN_OK && rpn_set_stack_max(c, 1) == RPN_OK);
+    CHECK(run(c, "chs") == RPN_OK && level_shows(c, 0, "[[-4 -9 -1][-0 -1 1]]"));
+    rpn_free(c);
+    CHECK(m.allocs == m.frees);
+}
+
+/* Each operation starts with a retained binding and a distinct LASTX.
+ * Compare every operand before retrying the failed operation in place. */
+static void test_matrix_failures(void)
+{
+    static const struct {
+        const char *setup;
+        const char *op;
+    } cases[] = {
+        { "", "[[1 2 3][4 5 6][7 8 (9,1)]]" },
+        { "1 2 3 4 2 2", "matrix" },
+        { "3", "identity" },
+        { "a", "transpose" },
+        { "a", "det" },
+        { "a", "inverse" },
+        { "a", "neg" },
+        { "[[4 9 1][0 1 -1]]", "sqrt" },
+        { "[(1,2) 3]", "sin" },
+        { "a [4 7]", "solve" },
+        { "a [[1 0][2 1]]", "*" },
+        { "a [1 2]", "*" },
+        { "a [[1 0][2 1]]", "+" },
+        { "a (2,1)", "*" },
+        { "a 2", "/" },
+        { "[[1 0][2 1]]", "store* { a }" },
+        { "1 2 3 4 5 6 7 a", "size" },
+        { "[[1 2 3][4 5 6][7 8 9]]", "unpack" }
+    };
+    char before[8][RPN_FORMAT_MAX];
+    size_t i, level, depth;
+    int fail, calls, base, live;
+    rpn_value_t v;
+    mock_t m;
+    rpn_ctx_t *c;
+
+    for (i = 0; i < sizeof cases / sizeof cases[0]; i++) {
+        calls = 0;
+        for (fail = 0; fail <= calls; fail++) {
+            c = make(&m);
+            CHECK(run(c, "[[5]] norm drop [[0 2][1 3]] store { a }") == RPN_OK);
+            CHECK(run(c, cases[i].setup) == RPN_OK);
+            depth = rpn_depth(c);
+            CHECK(depth <= 8);
+            for (level = 0; level < depth && level < 8; level++) {
+                CHECK(rpn_peek(c, level, &v) == RPN_OK);
+                CHECK(rpn_format(c, &v, before[level], sizeof before[level]) == 0);
+            }
+            base = m.calls;
+            live = m.allocs - m.frees;
+            if (!fail) {
+                CHECK(run(c, cases[i].op) == RPN_OK);
+                calls = m.calls - base;
+                CHECK(calls > 0);
+            } else {
+                m.fail_at = base + fail;
+                CHECK(run(c, cases[i].op) == RPN_E_NOMEM && m.nerrors == 1);
+                CHECK(!rpn_in_program(c) && rpn_depth(c) == depth);
+                CHECK(m.allocs - m.frees == live);
+                for (level = 0; level < depth && level < 8; level++) {
+                    CHECK(level_shows(c, level, before[level]));
+                }
+                CHECK(run(c, "a lastx") == RPN_OK);
+                CHECK(level_shows(c, 1, "[[0 2][1 3]]") && level_shows(c, 0, "[[5]]"));
+                CHECK(run(c, "drop drop") == RPN_OK && run(c, cases[i].op) == RPN_OK);
+            }
+            rpn_free(c);
+            CHECK(m.allocs == m.frees);
+        }
+    }
+}
+
+static void test_matrix_owners(void)
+{
+    mock_t m;
+    rpn_ctx_t *c = make(&m);
+
+    CHECK(run(c, "[[1 2][2 4]] dup store { m } [[9]] norm drop inverse") ==
+          RPN_E_DOMAIN);
+    CHECK(run(c, "m lastx") == RPN_OK && rpn_depth(c) == 3);
+    CHECK(level_shows(c, 0, "[[9]]") && level_shows(c, 1, "[[1 2][2 4]]"));
+    CHECK(level_shows(c, 2, "[[1 2][2 4]]"));
+    CHECK(run(c, "clear function { twice local { a } a a + } m twice m") == RPN_OK);
+    CHECK(level_shows(c, 1, "[[2 4][4 8]]") && level_shows(c, 0, "[[1 2][2 4]]"));
+    CHECK(run(c, "clear function { fail local { a } a inverse } m fail") ==
+          RPN_E_DOMAIN);
+    CHECK(run(c, "m clearvars") == RPN_OK && level_shows(c, 0, "[[1 2][2 4]]"));
+    CHECK(run(c, "clear function { recover [[1 2][3]]") == RPN_E_BAD_ARG);
+    CHECK(run(c, "[[4]] } recover") == RPN_OK && level_shows(c, 0, "[[4]]"));
+    CHECK(run(c, "clear function { shortmat [[1 2][3 4]] } 4 steplimit shortmat") ==
+          RPN_E_STEP_LIMIT);
+    CHECK(!rpn_in_program(c) && !rpn_depth(c));
+    CHECK(run(c, "100 steplimit shortmat") == RPN_OK && level_shows(c, 0, "[[1 2][3 4]]"));
+    CHECK(run(c, "clear 32 identity") == RPN_OK);
+    CHECK(run(c, "31 31 at") == RPN_OK && top_is_real(c, 1));
+    CHECK(run(c, "clear [[1][2]] [[3 4]]") == RPN_OK);
+    CHECK(rpn_set_array_max(c, 3) == RPN_OK);
+    CHECK(run(c, "*") == RPN_E_BAD_ARG && rpn_depth(c) == 2);
+    CHECK(level_shows(c, 1, "[[1][2]]") && level_shows(c, 0, "[[3 4]]"));
+    rpn_free(c);
+    CHECK(m.allocs == m.frees);
+}
+
 static void test_numeric_extremes(void)
 {
     CHECK(evals_real("1e308 ln1p", log(1e308)));
@@ -1830,6 +2752,26 @@ static void test_numeric_extremes(void)
 
 int main(void)
 {
+    test_array_map();
+    test_array_functions();
+    test_matrix_api();
+    test_matrix_input();
+    test_matrix_math();
+    test_matrix_systems();
+    test_dependent_rows();
+    test_dense_inverse();
+    test_matrix_failures();
+    test_matrix_owners();
+    test_vector_api();
+    test_vector_input();
+    test_vector_capacity();
+    test_vector_format();
+    test_vector_math();
+    test_vector_lifetimes();
+    test_vector_failures();
+    test_value_owners();
+    test_owner_failures();
+    test_local_replacement();
     test_block_boundaries();
     test_numeric_extremes();
     test_parser_bounds();

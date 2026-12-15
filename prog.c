@@ -166,16 +166,144 @@ int rpn_func_find(const rpn_ctx_t *c, const char *name, size_t *body)
     return 0;
 }
 
+/* ---- bracketed literals --------------------------------------------- */
+
+#if RPN_HAS_ARRAYS
+enum { LIT_START = 1, LIT_VECTOR, LIT_ROW, LIT_BETWEEN };
+
+/* Scratch stays private until the outer closing bracket. */
+static void end_literal(rpn_ctx_t *c)
+{
+    if (c->items) {
+        c->env.release(c->env.user, c->items);
+        c->items = NULL;
+    }
+    c->nitems = c->itemcap = 0;
+    c->row_start = c->row_width = 0;
+    c->literal = 0;
+}
+
+static int publish_literal(rpn_ctx_t *c)
+{
+    rpn_value_t v;
+    int matrix = c->literal == LIT_BETWEEN;
+    size_t cols = matrix ? c->row_width : 1;
+    int rc;
+
+    rc = rpn_array_alloc(c, matrix ? RPN_T_MATRIX : RPN_T_VECTOR,
+                         c->nitems / cols, cols, c->itemtype, c->items, &v);
+    if (rc != RPN_OK) {
+        return rc;
+    }
+    c->items = NULL;
+    rc = rpn_stk_push(c, &v);
+    rpn_val_drop(&v);
+    return rc;
+}
+
+/* Validate row boundaries even when skipping or storing a program.
+ * Only immediate execution and program replay need element storage. */
+static int literal_token(rpn_ctx_t *c, const char *tok)
+{
+    rpn_value_t v;
+    size_t width;
+    int rc, err = RPN_OK;
+    int execute = !c->prog_mode && !c->skip;
+    int done = 0;
+
+    if (*tok == '[') {
+        if (!c->literal) {
+            c->literal = LIT_START;
+            c->itemtype = RPN_T_REAL;
+            c->gstart = c->prog_len;
+        } else if (c->literal == LIT_START || c->literal == LIT_BETWEEN) {
+            c->literal = LIT_ROW;
+            c->row_start = c->nitems;
+        } else {
+            return RPN_E_BAD_ARG;
+        }
+    } else if (*tok == ']') {
+        if (c->literal == LIT_ROW) {
+            width = c->nitems - c->row_start;
+            if (!width || (c->row_width && width != c->row_width)) {
+                return RPN_E_BAD_ARG;
+            }
+            c->row_width = width;
+            c->literal = LIT_BETWEEN;
+        } else if (c->literal == LIT_VECTOR || c->literal == LIT_BETWEEN) {
+            done = 1;
+        } else {
+            return RPN_E_BAD_ARG;
+        }
+    } else {
+        if (c->literal == LIT_BETWEEN || c->nitems >= c->array_max) {
+            return RPN_E_BAD_ARG;
+        }
+        if (c->literal == LIT_START) {
+            c->literal = LIT_VECTOR;
+        }
+        rc = rpn_num_parse(tok, &v, &err);
+        if (rc != 1) {
+            return rc < 0 ? err : RPN_E_BAD_ARG;
+        }
+        if (execute) {
+            rc = rpn_array_append(c, &v);
+            if (rc != RPN_OK) {
+                return rc;
+            }
+        }
+        c->nitems++;
+    }
+    if (c->prog_mode) {
+        rc = store_tokens(c, tok, NULL);
+    } else if (done && execute) {
+        rc = publish_literal(c);
+    } else {
+        rc = RPN_OK;
+    }
+    if (rc == RPN_OK && done) {
+        end_literal(c);
+        c->skip = 0;
+    }
+    return rc;
+}
+#endif
+
+/* ---- input state ---------------------------------------------------- */
+
+/* During program entry a partially stored atom rolls back to gstart. */
+static int pending_atom(const rpn_ctx_t *c)
+{
+#if RPN_HAS_ARRAYS
+    return c->gcmd || c->literal;
+#else
+    return c->gcmd ? 1 : 0;
+#endif
+}
+
 int rpn_in_program(const rpn_ctx_t *c)
 {
-    return c->prog_mode || (c->gcmd ? 1 : 0);
+    return c->prog_mode || pending_atom(c);
+}
+
+int rpn_in_literal(const rpn_ctx_t *c)
+{
+#if RPN_HAS_ARRAYS
+    return c->literal && !c->prog_mode;
+#else
+    (void)c;
+    return 0;
+#endif
 }
 
 void rpn_abort(rpn_ctx_t *c)
 {
-    if (c->gcmd && c->prog_mode && !c->running) {
+    if (c->prog_mode && !c->running && pending_atom(c)) {
         c->prog_len = c->gstart;            /* forget the half-entered atom */
     }
+#if RPN_HAS_ARRAYS
+    end_literal(c);
+#endif
     c->gcmd = NULL;
     c->gphase = 0;
     c->gcount = 0;
@@ -184,9 +312,23 @@ void rpn_abort(rpn_ctx_t *c)
     c->skip_depth = 0;
 }
 
+#if RPN_HAS_ARRAYS
+int rpn_cancel_literal(rpn_ctx_t *c)
+{
+    int depth;
+
+    if (!c || !c->literal) {
+        return 0;
+    }
+    depth = c->literal == LIT_ROW ? 2 : 1;
+    rpn_abort(c);
+    return depth;
+}
+#endif
+
 int rpn_end_input(rpn_ctx_t *c)
 {
-    int block;
+    const char *what;
 
     if (!c) {
         return RPN_E_BAD_ARG;
@@ -194,20 +336,25 @@ int rpn_end_input(rpn_ctx_t *c)
     if (!rpn_in_program(c)) {
         return RPN_OK;
     }
-    block = c->prog_mode;
+    what = c->prog_mode ? "unfinished block" : "unfinished group";
+#if RPN_HAS_ARRAYS
+    if (rpn_in_literal(c)) {
+        what = c->literal == LIT_ROW || c->literal == LIT_BETWEEN ?
+               "unfinished matrix" : "unfinished vector";
+    }
+#endif
     rpn_abort(c);
-    if (block) {
+    if (c->prog_mode) {
         c->prog_len = c->block_start;
         c->nsyms = c->block_syms;
         c->prog_mode = c->def_func = 0;
     }
-    return rpn_fail(c, RPN_E_PROGRAM, block ? "unfinished block" :
-                                             "unfinished group");
+    return rpn_fail(c, RPN_E_PROGRAM, what);
 }
 
 int rpn_host_command(rpn_ctx_t *c)
 {
-    if (c->gcmd) {
+    if (pending_atom(c)) {
         return RPN_HOST_GROUP;
     }
     if (c->prog_mode) {
@@ -529,7 +676,7 @@ static int do_return(rpn_ctx_t *c)
     }
     f = &c->frames[--c->nframes];
     if (f->isfunc) {
-        c->nlocs = c->lbase;            /* the callee's locals go away */
+        rpn_vars_drop(c->locs, &c->nlocs, c->lbase);
     }
     c->pc = f->ret;
     c->lbase = f->lbase;
@@ -619,6 +766,13 @@ int rpn_feed(rpn_ctx_t *c, const char *tok)
     if (c->gcmd) {
         return group_token(c, tok);
     }
+#if RPN_HAS_ARRAYS
+    if (c->literal || *tok == '[' || *tok == ']') {
+        int rc = literal_token(c, tok);
+
+        return rc == RPN_OK ? rc : rpn_fail(c, rc, tok);
+    }
+#endif
     if (c->prog_mode && !c->running) {
         return enter_token(c, tok);
     }
@@ -638,7 +792,6 @@ static int run_program(rpn_ctx_t *c, size_t off, int in_func, size_t sstart)
     c->running = 1;
     c->halt = 0;
     c->nframes = 0;
-    c->nlocs = 0;
     c->lbase = 0;
     c->in_func = in_func;
     c->sstart = sstart;
@@ -651,7 +804,7 @@ static int run_program(rpn_ctx_t *c, size_t off, int in_func, size_t sstart)
         }
         tok = c->prog + c->pc;
         c->pc += strlen(tok) + 1;
-        rc = c->gcmd ? group_token(c, tok) : dispatch(c, tok);
+        rc = rpn_feed(c, tok);
         if (rc != RPN_OK) {
             break;
         }
@@ -659,7 +812,7 @@ static int run_program(rpn_ctx_t *c, size_t off, int in_func, size_t sstart)
     c->running = 0;
     c->halt = 0;
     c->nframes = 0;
-    c->nlocs = 0;
+    rpn_vars_drop(c->locs, &c->nlocs, 0);
     c->lbase = 0;
     c->in_func = 0;
     c->sstart = 0;
@@ -707,8 +860,7 @@ static int c_label(rpn_ctx_t *c)
  */
 static int c_local(rpn_ctx_t *c)
 {
-    size_t o, n = 0, i;
-    const char *nm;
+    size_t o, n = 0;
     int rc;
 
     if (!c->running || !c->in_func) {
@@ -721,17 +873,11 @@ static int c_local(rpn_ctx_t *c)
     if (c->depth < n) {
         return RPN_E_STACK_UNDERFLOW;
     }
-    o = c->gitems;
-    for (i = 0; i < n; i++) {
-        nm = c->prog + o;
-        rc = rpn_local_def(c, nm, &STK_AT(c, n - 1 - i));
-        if (rc != RPN_OK) {
-            return rc;
-        }
-        o += strlen(nm) + 1;
+    rc = rpn_locals_bind(c, c->prog + c->gitems, c->stack + (c->depth - n), n);
+    if (rc == RPN_OK) {
+        c->depth -= n;                  /* ownership moved to the locals */
     }
-    c->depth -= n;
-    return RPN_OK;
+    return rc;
 }
 
 /* Finds the label named by c->arg in the current scope. */
@@ -802,7 +948,7 @@ static int pop_limit(rpn_ctx_t *c, unsigned long max, unsigned long *n)
         return RPN_E_DOMAIN;
     }
     *n = (unsigned long)x->u.i;
-    c->depth--;
+    rpn_stk_drop(c, 1);
     return RPN_OK;
 }
 

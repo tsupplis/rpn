@@ -10,29 +10,35 @@
 #include <string.h>
 #include "intern.h"
 
-/* Makes room for one more entry.  The stack is unchanged on failure. */
-static int grow(rpn_ctx_t *c)
+int rpn_stk_reserve(rpn_ctx_t *c, size_t extra)
 {
     size_t ncap, limit = (size_t)-1 / sizeof(rpn_value_t);
     rpn_value_t *ns;
 
-    if (c->depth < c->cap) {
+    if (extra > c->max - c->depth) {
+        return RPN_E_STACK_OVERFLOW;
+    }
+    if (extra <= c->cap - c->depth) {
         return RPN_OK;
     }
     if (limit > c->max) {
         limit = c->max;
     }
-    if (c->depth >= limit) {
+    if (extra > limit - c->depth) {
         return RPN_E_NOMEM;
     }
     ncap = c->cap > limit / 2 ? limit : c->cap * 2;
     if (ncap == 0) {
         ncap = limit < 8 ? limit : 8;
     }
+    if (ncap < c->depth + extra) {
+        ncap = c->depth + extra;
+    }
     ns = (rpn_value_t *)c->env.alloc(c->env.user, ncap * sizeof *ns);
     if (ns == NULL) {
         return RPN_E_NOMEM;
     }
+    /* Relocation transfers the live slots to ns with no new owners. */
     if (c->depth > 0) {
         memcpy(ns, c->stack, c->depth * sizeof *ns);
     }
@@ -46,17 +52,23 @@ static int grow(rpn_ctx_t *c)
 
 int rpn_stk_push(rpn_ctx_t *c, const rpn_value_t *v)
 {
-    int rc;
+    int rc = rpn_stk_reserve(c, 1);
 
-    if (c->depth >= c->max) {
-        return RPN_E_STACK_OVERFLOW;
-    }
-    rc = grow(c);
     if (rc != RPN_OK) {
         return rc;
     }
-    c->stack[c->depth++] = *v;
+    c->stack[c->depth] = rpn_value_int(0L);
+    rpn_val_copy(&c->stack[c->depth], v);
+    c->depth++;
     return RPN_OK;
+}
+
+void rpn_stk_drop(rpn_ctx_t *c, size_t n)
+{
+    while (n > 0) {
+        rpn_val_drop(&c->stack[--c->depth]);
+        n--;
+    }
 }
 
 /* ---- public API -------------------------------------------------- */
@@ -91,6 +103,14 @@ int rpn_peek(const rpn_ctx_t *c, size_t level, rpn_value_t *out)
 
 int rpn_push(rpn_ctx_t *c, const rpn_value_t *v)
 {
+    if (!c || !v) {
+        return RPN_E_BAD_ARG;
+    }
+#if RPN_HAS_ARRAYS
+    if (rpn_is_array(v) && v->u.array) {
+        return v->u.array->owner == c ? rpn_stk_push(c, v) : RPN_E_BAD_ARG;
+    }
+#endif
     if (v->tag != RPN_T_INT && v->tag != RPN_T_REAL &&
         v->tag != RPN_T_COMPLEX) {
         return RPN_E_TYPE;
@@ -111,16 +131,18 @@ static int c_dup(rpn_ctx_t *c)
 {
     rpn_value_t top;
 
+    /* Borrow by value because the push may relocate the stack. */
     top = STK_AT(c, 0);
     return rpn_stk_push(c, &top);
 }
 
 static int c_drop(rpn_ctx_t *c)
 {
-    c->depth--;
+    rpn_stk_drop(c, 1);
     return RPN_OK;
 }
 
+/* Swap and the two rolls permute owners without acquiring or dropping any. */
 static int c_swap(rpn_ctx_t *c)
 {
     rpn_value_t t;
@@ -155,16 +177,13 @@ static int c_rollup(rpn_ctx_t *c)
 
 static int c_clear(rpn_ctx_t *c)
 {
-    c->depth = 0;
+    rpn_stk_drop(c, c->depth);
     return RPN_OK;
 }
 
 static int c_lastx(rpn_ctx_t *c)
 {
-    rpn_value_t v;
-
-    v = c->lastx;
-    return rpn_stk_push(c, &v);
+    return rpn_stk_push(c, &c->lastx);
 }
 
 const rpn_cmd_t rpn_stack_cmds[] = {

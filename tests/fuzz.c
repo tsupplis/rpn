@@ -18,6 +18,7 @@
  *
  * usage: fuzz [-n rounds] file...
  */
+#include <ctype.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -67,10 +68,15 @@ static void f_error(void *u, int code, const char *m)
 /* Breaks every "limit" so that steplimit and calllimit cannot be used. */
 static void defuse(char *s, size_t n)
 {
-    size_t i;
+    size_t i, j;
 
     for (i = 0; i + 5 <= n; i++) {
-        if (memcmp(s + i, "limit", 5) == 0) {
+        for (j = 0; j < 5; j++) {
+            if (tolower((unsigned char)s[i + j]) != "limit"[j]) {
+                break;
+            }
+        }
+        if (j == 5) {
             s[i + 4] = 'x';
         }
     }

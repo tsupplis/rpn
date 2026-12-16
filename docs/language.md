@@ -148,8 +148,9 @@ detects a singular matrix.
 
 **Numerical limits.** The solver uses partial pivoting and checks each
 pivot against estimated cancellation error. Ill-conditioned systems can
-still lose accuracy. If a row update overflows, the solver retries after
-scaling the equation by a power of two. It reports real overflow if the
+still lose accuracy. Before an elimination multiplier underflows, the solver
+rescales the affected equations by powers of two. It also retries overflowing
+row updates after scaling. It reports real overflow if the
 scaling would lose data or the result exceeds the supported range.
 Complex determinants track real and imaginary parts with separate exponents. See the
 [numerical regression cases](vectest.md#numerical-regression-cases).

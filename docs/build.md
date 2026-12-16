@@ -78,6 +78,6 @@ sh tests/emu_cmp.sh dos/rpn.exe
 | files | emu2 cannot see `/tmp`; copy the file under the project |
 | stdin | `rpn.cmd` never sees end of file on redirected input: use `-x` or `-l` with a file name |
 | command line | CP/M-86 upper-cases it (the `bad_opt` scenario differs by design) |
-| comparing | strip `\r`, drop blank lines, `RPN:` becomes `rpn:`, sort both sides; `tests/emu_cmp.sh cpm86/rpn.cmd` does it |
+| comparing | strip `\r`, drop blank lines, `RPN:` becomes `rpn:`, compare in order. DOS checks stdout and stderr separately. CP/M-86 checks the combined stream. Native and DOS use the fixture exit status, CP/M-86 expects zero |
 | excluded from shared comparisons | native array scenarios, `cont_eof`, `overflow`, `bad_opt`, `join_ok` and fixtures requiring file arguments |
 | FPU | emu2 has none: the software path runs, the 8087 path is checked by the link only |

@@ -207,7 +207,12 @@ int cx_log(cx_t *r, const cx_t *z)
     if (z->re == 0.0 && z->im == 0.0) {
         return RPN_E_DOMAIN;
     }
-    re = log(cx_abs(z));
+    /* Halve both components before their modulus can overflow. */
+    if (fabs(z->re) > RPN_BIG / 2 || fabs(z->im) > RPN_BIG / 2) {
+        re = log(cx_hypot(z->re * 0.5, z->im * 0.5)) + CX_LN2;
+    } else {
+        re = log(cx_abs(z));
+    }
     im = cx_arg(z);
     cx_set(r, re, im);
     return cx_check(r);
@@ -289,6 +294,11 @@ int cx_tan(cx_t *r, const cx_t *z)
     cx_t s, c;
     int rc;
 
+    /* Beyond 375 even 4 exp(-2 |x|) is below binary64 range. */
+    if (fabs(z->im) > 375.0) {
+        cx_set(r, 0.0, z->im < 0.0 ? -1.0 : 1.0);
+        return RPN_OK;
+    }
     rc = cx_sin(&s, z);
     if (rc == RPN_OK) {
         rc = cx_cos(&c, z);
@@ -324,6 +334,11 @@ int cx_tanh(cx_t *r, const cx_t *z)
     cx_t s, c;
     int rc;
 
+    /* Beyond 375 even 4 exp(-2 |x|) is below binary64 range. */
+    if (fabs(z->re) > 375.0) {
+        cx_set(r, z->re < 0.0 ? -1.0 : 1.0, 0.0);
+        return RPN_OK;
+    }
     rc = cx_sinh(&s, z);
     if (rc == RPN_OK) {
         rc = cx_cosh(&c, z);
@@ -351,6 +366,11 @@ int cx_asinh(cx_t *r, const cx_t *z)
     cx_t t, one, w;
     int rc;
 
+    /* The first correction to z is cubic and below roundoff here. */
+    if (fabs(z->re) < 5e-9 && fabs(z->im) < 5e-9) {
+        *r = *z;
+        return RPN_OK;
+    }
     if (z->re == 0.0) {
         double y = z->im;
 
@@ -366,6 +386,14 @@ int cx_asinh(cx_t *r, const cx_t *z)
         rc = cx_asinh(r, &w);
         if (rc == RPN_OK) {
             cx_set(r, -r->re, -r->im);
+        }
+        return rc;
+    }
+    /* In the right half-plane asinh(z) = log(2z) + O(1/z^2). */
+    if (fabs(z->re) > 1e8 || fabs(z->im) > 1e8) {
+        rc = cx_log(r, z);
+        if (rc == RPN_OK) {
+            r->re += CX_LN2;
         }
         return rc;
     }
@@ -433,6 +461,11 @@ int cx_atanh(cx_t *r, const cx_t *z)
     double re = z->re;
     int rc;
 
+    /* The first correction to z is cubic and below roundoff here. */
+    if (fabs(z->re) < 5e-9 && fabs(z->im) < 5e-9) {
+        *r = *z;
+        return RPN_OK;
+    }
     if (z->im == 0.0) {
         if (fabs(re) == 1.0) {
             return RPN_E_DOMAIN;

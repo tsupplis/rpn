@@ -416,7 +416,7 @@ static int process(cli_t *cli, FILE *f)
     int toolong, ended = 0;
     int balance = 0;
 #if RPN_HAS_ARRAYS
-    int discard = 0;
+    int discard = 0, depth;
 #endif
     unsigned long last_token_line = 0;
 
@@ -425,7 +425,7 @@ static int process(cli_t *cli, FILE *f)
         cli->lineno++;
 #if RPN_HAS_ARRAYS
         if (discard) {
-            if (balance <= -discard) {
+            if (balance <= -depth) {
                 discard = balance = 0;
             }
             continue;
@@ -440,9 +440,12 @@ static int process(cli_t *cli, FILE *f)
 #if RPN_HAS_ARRAYS
             /* Ignore the remaining lines of a damaged literal. Its tail
              * must never be executed as independent scalar commands. */
-            discard = rpn_cancel_literal(cli->calc);
-            if (!discard || balance <= -discard) {
-                discard = balance = 0;
+            /* depth covers submitted lines. balance also counts any
+             * opening brackets still buffered by a continuation. */
+            depth = rpn_cancel_literal(cli->calc);
+            discard = balance > -depth;
+            if (!discard) {
+                balance = 0;
             }
 #endif
             pending = 0;

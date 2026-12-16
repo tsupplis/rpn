@@ -961,6 +961,7 @@ static void test_hyperbolic(void)
     CHECK(evals_real("-1 asinh", -0.881373587019543));
     CHECK(evals_real("1 acosh", 0.0));
     CHECK(evals_real("2 acosh", 1.3169578969248166));
+    CHECK(evals_real("-0.9999999999999999 atanh", -18.714973875118524));
     CHECK(evals_real("0.5 atanh", 0.5493061443340549));
     CHECK(evals_real("-0.5 atanh", -0.5493061443340549));
     CHECK(evals_real("1e20 asinh", 46.74484904044087));
@@ -2416,6 +2417,14 @@ static void test_matrix_math(void)
 static void test_matrix_systems(void)
 {
     CHECK(evals_real("[[0 2][1 3]] det", -2));
+    CHECK(shows("[[1e200 0][1e-200 1e300]] [1e200 1e300] solve", "[1 1]"));
+    CHECK(evals_real("[[1e200 0][1e-200 1e300]] inverse 1 1 at 1e300 *", 1));
+    CHECK(evals_real("[[1e200 1e200][1e-200 2e-200]] det", 1));
+    CHECK(shows("[[1e200 1e200][1e-200 2e-200]] [2e200 3e-200] solve", "[1 1]"));
+    CHECK(evals_real("[[1e200 1e200][1e-200 2e-200]] inverse 1 0 at 1e200 *", -1));
+    CHECK(fails_with("[[1e200 1e200][1e-200 1e-200]] det", RPN_E_DOMAIN, 1));
+    CHECK(fails_with("[[1e200 1e200][1e-200 1e-200]] inverse", RPN_E_DOMAIN, 1));
+    CHECK(fails_with("[[1e200 1e200][1e-200 1e-200]] [1 2] solve", RPN_E_DOMAIN, 2));
     CHECK(evals_real("[[1 2 3][0 1 4][5 6 0]] det", 1));
     CHECK(evals_cx("[[(0,1) 0][0 2]] det", 0, 2));
     CHECK(evals_exact("[[(1e308,1e-30)]] det im", 1e-30));
@@ -2738,6 +2747,18 @@ static void test_matrix_owners(void)
 
 static void test_numeric_extremes(void)
 {
+    CHECK(evals_exact("(1e-20,0) ln1p re", 1e-20));
+    CHECK(evals_exact("(1e-20,0) expm1 re", 1e-20));
+    CHECK(evals_exact("(1e-20,0) asinh re", 1e-20));
+    CHECK(evals_exact("(1e-20,0) atanh re", 1e-20));
+    CHECK(evals_cx("(1e-20,2e-20) ln1p 1e20 *", 1, 2));
+    CHECK(evals_cx("(1e-20,2e-20) expm1 1e20 *", 1, 2));
+    CHECK(evals_cx("(1e-20,2e-20) asinh 1e20 *", 1, 2));
+    CHECK(evals_cx("(1e-20,2e-20) atanh 1e20 *", 1, 2));
+    CHECK(evals_cx("(1e200,0) asinh", log(2e200), 0));
+    CHECK(evals_cx("(0,1000) tan", 0, 1));
+    CHECK(evals_cx("(-1000,1) tanh", -1, 0));
+    CHECK(evals_cx("(1.5e308,1.5e308) ln", log(1.5e308) + log(2.0) / 2, atan(1.0)));
     CHECK(evals_real("1e308 ln1p", log(1e308)));
     CHECK(evals_real("704 expm1 1e305 /", exp(704.0) / 1e305));
     CHECK(evals_real("1e308 100 percent 1e308 /", 1.0));

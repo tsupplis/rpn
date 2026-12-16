@@ -13,14 +13,19 @@ CC     = cc
 ANSI   = -ansi -pedantic -Wall -Wextra -Werror -O1 -g
 SAN    = -std=c11 -Wall -Wextra -Werror -Wno-deprecated-declarations -g -fsanitize=address,undefined -fno-sanitize-recover=undefined
 
-all: ansi san
+# Both builds replace ../native. Serialize them even under make -j.
+all:
+	$(MAKE) ansi
+	$(MAKE) san
 
 ansi:
-	rm -rf ../native && cd .. && $(MAKE) CFLAGS="$(ANSI)"
+	rm -rf ../native
+	cd .. && $(MAKE) CFLAGS="$(ANSI)"
 	$(MAKE) check CFLAGS="$(ANSI)"
 
 san:
-	rm -rf ../native && cd .. && $(MAKE) CFLAGS="$(SAN)"
+	rm -rf ../native
+	cd .. && $(MAKE) CFLAGS="$(SAN)"
 	$(MAKE) check CFLAGS="$(SAN)"
 
 check: ../native/unit

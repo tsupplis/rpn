@@ -111,7 +111,11 @@ static double r_acosh(double x)
 /* |x| < 1 */
 static double r_atanh(double x)
 {
-    return 0.5 * r_log1p(2.0 * x / (1.0 - x));
+    /* Odd symmetry avoids rounding the log1p argument to -1. */
+    double a = fabs(x);
+    double r = 0.5 * r_log1p(2.0 * a / (1.0 - a));
+
+    return x < 0.0 ? -r : r;
 }
 
 /* ---- complex variants of the derived functions --------------------- */
@@ -142,6 +146,13 @@ static int mf_log1p(cx_t *r, const cx_t *z)
     int rc;
 
     cx_set(&one, 1.0, 0.0);
+    /* log|1+z| = log1p(2x + x*x + y*y)/2 near the origin. */
+    if (fabs(z->re) < 0.5 && fabs(z->im) < 0.5) {
+        double x = z->re, y = z->im;
+
+        cx_set(r, 0.5 * r_log1p(x * (2.0 + x) + y * y), atan2(y, 1.0 + x));
+        return RPN_OK;
+    }
     rc = cx_add(r, z, &one);
     return rc != RPN_OK ? rc : cx_log(r, r);
 }
@@ -152,6 +163,13 @@ static int mf_expm1(cx_t *r, const cx_t *z)
     int rc;
 
     cx_set(&one, 1.0, 0.0);
+    /* Avoid subtracting one from a rounded cosine or exponential. */
+    if (fabs(z->re) < 0.5 && fabs(z->im) < 0.5) {
+        double x = z->re, y = z->im, s = sin(0.5 * y);
+
+        cx_set(r, r_expm1(x) * cos(y) - 2.0 * s * s, exp(x) * sin(y));
+        return RPN_OK;
+    }
     rc = cx_exp(r, z);
     return rc != RPN_OK ? rc : cx_sub(r, r, &one);
 }

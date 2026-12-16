@@ -100,6 +100,12 @@ imaginary part. For the last case, dividing both sides by `1e308` gives
 an independent check on the solution. Both forms divide a zero residual
 by a negative pivot, so the second component prints as `-0`.
 
+For `[[1e200 1e200][1e-200 2e-200]]`, check determinant 1 and solution
+`[1 1]` for `[2e200 3e-200]`. Making the columns identical must trigger
+a domain error. The unscaled multiplier would underflow to zero. Also
+check `[[1e200 0][1e-200 1e300]]` with `[1e200 1e300]`. Its solution is
+`[1 1]` and scaling the second row alone would overflow.
+
 ## 4. Scalar functions and examples
 
 Start with `neg`, then `sqrt`, then `sin`. For each function, compare every
@@ -129,7 +135,7 @@ rounding, real and complex output types, and failure after partial promotion.
 - Run targeted checks, related variants and then `make test` under strict C89
   and ASan/UBSan. Include bracketed inputs in the existing fuzz tests.
 - Build CP/M-86 and DOS at each stage. Check the [scalar output](../tests/aztec/scalar.rsp)
-  in order, then compare shared scenarios under `emu2`. Check stack order
-  separately for affected commands because the shared comparison sorts lines.
+  in order, then compare shared scenarios under `emu2`. The shared comparison
+  preserves output order within each available stream.
   Keep both Aztec libraries free of array modules and both executables
   independent of overlays.

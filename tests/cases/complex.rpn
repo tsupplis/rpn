@@ -14,3 +14,13 @@ re
 5 (0,1) *
 (5,0) demote
 7 re
+clear
+-0.9999999999999999 atanh
+(1e-20,0) ln1p
+(1e-20,0) expm1
+(1e-20,0) asinh
+(1e-20,0) atanh
+(1e200,0) asinh
+(0,1000) tan
+(1000,0) tanh
+(1.5e308,1.5e308) ln

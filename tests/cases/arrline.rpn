@@ -45,3 +45,21 @@ function { damaged
 9 }
 damaged
 * p
+clear 77
+[1 _
+2 #xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+3] [4
+42
+* p
+clear 88
+[[1
+2]                                                                                                                                                                                                                                                               [3
+44
+5]] [6
+43
+* p
+clear 99
+[1
+2                                                                                                                                                                                                                                                                ] [4
+45
+* p

@@ -2417,6 +2417,20 @@ static void test_matrix_math(void)
 static void test_matrix_systems(void)
 {
     CHECK(evals_real("[[0 2][1 3]] det", -2));
+    /* A tiny entry below the pivot must not change another row's ratio. */
+    CHECK(shows("[[1e308 0 0][1e308 1 0][1e-310 0 1e308]] "
+                "[1e308 1e308 1e308] solve", "[1 0 1]"));
+    CHECK(shows("[[1e308 0 0][1e308 1 0][5e-324 0 1e308]] "
+                "[1e308 1e308 1e308] solve", "[1 0 1]"));
+    CHECK(shows("[[1e200 1e200][1e-200 2e-200]] [1 0] solve 1e200 *", "[2 -1]"));
+    /* The imaginary multiplier is 1e-400, but its contribution survives. */
+    CHECK(evals_cx("[[1e200 1e200][(1,1e-200) 2]] det", 1e200, -1));
+    CHECK(evals_real("[[1e200 1e200][(1,1e-200) 2]] det im", -1));
+    CHECK(evals_real("[[1e200 1e200][(1,1e-200) 2]] [1e200 1] solve "
+                     "1 at im 1e200 *", -1));
+    CHECK(evals_real("[[1e200 1e200][(1,1e-200) 2]] inverse "
+                     "1 1 at im 1e200 *", 1));
+    CHECK(evals_real("[[(0,1e200) (0,1e200)][(1e-200,1) (0,2)]] det im", -1));
     CHECK(shows("[[1e200 0][1e-200 1e300]] [1e200 1e300] solve", "[1 1]"));
     CHECK(evals_real("[[1e200 0][1e-200 1e300]] inverse 1 1 at 1e300 *", 1));
     CHECK(evals_real("[[1e200 1e200][1e-200 2e-200]] det", 1));

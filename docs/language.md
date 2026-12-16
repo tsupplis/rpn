@@ -148,11 +148,12 @@ detects a singular matrix.
 
 **Numerical limits.** The solver uses partial pivoting and checks each
 pivot against estimated cancellation error. Ill-conditioned systems can
-still lose accuracy. Before an elimination multiplier underflows, the solver
-rescales the affected equations by powers of two. It also retries overflowing
-row updates after scaling. It reports real overflow if the
-scaling would lose data or the result exceeds the supported range.
-Complex determinants track real and imaginary parts with separate exponents. See the
+still lose accuracy. Elimination multipliers and complex determinants keep
+separate binary exponents for the real and imaginary parts. For very small
+multipliers, the solver can scale the receiving equation up to protect its
+right-hand side. It retries overflowing row updates after scaling down.
+It reports real overflow if scaling would lose data or the result exceeds
+the supported range. See the
 [numerical regression cases](vectest.md#numerical-regression-cases).
 
 `transpose`, `det`, `inverse` and `solve` save the previous top in `lastx`

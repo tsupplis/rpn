@@ -17,7 +17,7 @@ static double magnitude(const cx_t *z)
     return x > y ? x : y;
 }
 
-/* Shared update for forward elimination and back substitution. */
+/* Ordinary products for the pivot test and back substitution. */
 static int subtract_product(cx_t *dst, const cx_t *a, const cx_t *b)
 {
     cx_t term;
@@ -30,7 +30,8 @@ static int subtract_product(cx_t *dst, const cx_t *a, const cx_t *b)
  * its residual. Recover the weights by back substitution in U. Estimate
  * cancellation from the terms contributing to this row of L U, so a
  * small independent diagonal entry still passes. An unrepresentable
- * weight alone is not evidence that the pivot is zero. */
+ * weight alone is not evidence that the pivot is zero. Each lower
+ * triangular slot stores a magnitude as re * 2^im (see store_weight). */
 static int singular(const cx_t *w, size_t width, size_t k, cx_t *x)
 {
     const cx_t *row = w + k * width, *u;
@@ -42,7 +43,7 @@ static int singular(const cx_t *w, size_t width, size_t k, cx_t *x)
     if (pivot == 0.0) {
         return 1;
     }
-    for (first = 0; first < k && magnitude(&row[first]) == 0.0; first++) {
+    for (first = 0; first < k && row[first].re == 0.0; first++) {
         /* These rows did not contribute to the pivot. */
     }
     cx_set(&x[k], 1.0, 0.0);
@@ -56,9 +57,9 @@ static int singular(const cx_t *w, size_t width, size_t k, cx_t *x)
                 return 0;
             }
         }
-        weight = magnitude(&row[i - 1]);
+        weight = row[i - 1].re;
         if (weight > 0.0) {
-            error += weight * scale;
+            error += ldexp(weight * scale, (int)row[i - 1].im);
             if (pivot <= (k + 1) * error) {
                 return 1;
             }
@@ -68,159 +69,6 @@ static int singular(const cx_t *w, size_t width, size_t k, cx_t *x)
         }
     }
     return 0;
-}
-
-/* Scale the entire equation, including earlier multipliers and all
- * right-hand sides. The determinant needs the opposite exponent. */
-static int scale_row(cx_t *row, size_t width, int bits, long *shift)
-{
-    size_t i;
-    cx_t scaled;
-
-    for (i = 0; i < width; i++) {
-        scaled.re = ldexp(row[i].re, bits);
-        scaled.im = ldexp(row[i].im, bits);
-        if (!RPN_FINITE(scaled.re) || !RPN_FINITE(scaled.im) ||
-            ldexp(scaled.re, -bits) != row[i].re ||
-            ldexp(scaled.im, -bits) != row[i].im) {
-            return RPN_E_REAL_OVERFLOW;
-        }
-        row[i] = scaled;
-    }
-    if (shift) {
-        *shift -= bits;
-    }
-    return RPN_OK;
-}
-
-/* Retry an overflowing subtraction after scaling the whole equation,
- * including the multiplier and every right-hand side. Reserve room for
- * both products of a complex component and the subtraction. Reject any
- * scaling that would lose information at the other end of the range. */
-static int update_row(cx_t *row, size_t width, size_t j, size_t k,
-                      const cx_t *other, long *shift)
-{
-    cx_t value = row[j];
-    int a, b, bits, rc;
-
-    rc = subtract_product(&value, &row[k], other);
-    if (rc == RPN_E_REAL_OVERFLOW) {
-        frexp(magnitude(&row[k]), &a);
-        frexp(magnitude(other), &b);
-        bits = a + b > DBL_MAX_EXP ? a + b - DBL_MAX_EXP + 3 : 3;
-        rc = scale_row(row, width, -bits, shift);
-        if (rc != RPN_OK) {
-            return rc;
-        }
-        return subtract_product(&row[j], &row[k], other);
-    }
-    if (rc == RPN_OK) {
-        row[j] = value;
-    }
-    return rc;
-}
-
-/* A small entry may share a row with a large coefficient or RHS.
- * Before computing any multipliers, move the part of the exponent
- * adjustment that cannot fit in those rows onto the pivot equation. */
-static int balance_pivot(cx_t *top, size_t count, size_t width, size_t k,
-                         int *exponent, long *shift)
-{
-    size_t i, j;
-    int a, bits, largest, down = 0;
-    const cx_t *row;
-    double m;
-
-    for (i = 1; i < count; i++) {
-        row = top + i * width;
-        m = magnitude(&row[k]);
-        if (m == 0.0) {
-            continue;
-        }
-        frexp(m, &a);
-        bits = *exponent - a + DBL_MIN_EXP + 2;
-        if (bits <= down) {
-            continue;
-        }
-        for (j = 0; j < width; j++) {
-            if (magnitude(&row[j]) > m) {
-                m = magnitude(&row[j]);
-            }
-        }
-        frexp(m, &largest);
-        bits -= DBL_MAX_EXP - 1 - largest;
-        if (bits > down) {
-            down = bits;
-        }
-    }
-    *exponent -= down;
-    return down ? scale_row(top, width, -down, shift) : RPN_OK;
-}
-
-static int eliminate(cx_t *w, size_t n, size_t width, int *sign, long *shift)
-{
-    size_t i, j, k, pivot;
-    cx_t *x = w + n * width;
-    cx_t *row, *top;
-    cx_t factor, tmp;
-    int rc, a, b, bits;
-
-    *sign = 1;
-    *shift = 0;
-    for (k = 0; k < n; k++) {
-        top = w + k * width;
-        pivot = k;
-        for (i = k + 1; i < n; i++) {
-            if (magnitude(&w[i * width + k]) > magnitude(&w[pivot * width + k])) {
-                pivot = i;
-            }
-        }
-        if (pivot != k) {
-            row = w + pivot * width;
-            for (j = 0; j < width; j++) {
-                tmp = top[j];
-                top[j] = row[j];
-                row[j] = tmp;
-            }
-            *sign = -*sign;
-        }
-        if (singular(w, width, k, x)) {
-            return RPN_E_DOMAIN;
-        }
-        frexp(magnitude(&top[k]), &b);
-        rc = balance_pivot(top, n - k, width, k, &b, shift);
-        if (rc != RPN_OK) {
-            return rc;
-        }
-        for (i = k + 1; i < n; i++) {
-            row = w + i * width;
-            if (magnitude(&row[k]) == 0.0) {
-                continue;
-            }
-            /* Keep the multiplier normal even when the pivot dwarfs
-             * this entry. Allow two bits for complex division. */
-            frexp(magnitude(&row[k]), &a);
-            bits = b - a + DBL_MIN_EXP + 2;
-            if (bits > 0) {
-                rc = scale_row(row, width, bits, shift);
-                if (rc != RPN_OK) {
-                    return rc;
-                }
-            }
-            rc = cx_div(&factor, &row[k], &top[k]);
-            if (rc != RPN_OK) {
-                return rc;
-            }
-            row[k] = factor;
-            for (j = k + 1; j < width; j++) {
-                rc = update_row(row, width, j, k, &top[j], shift);
-                if (rc != RPN_OK) {
-                    return rc;
-                }
-            }
-        }
-    }
-    return RPN_OK;
 }
 
 /* A single exponent for a complex pivot can erase its smaller component.
@@ -274,6 +122,222 @@ static double component(scaled_t a)
     return ldexp(a.fraction, (int)a.exponent);
 }
 
+typedef struct factor_t {
+    scaled_t re, im;
+} factor_t;
+
+static scaled_t scaled(double x)
+{
+    scaled_t a;
+    int e;
+
+    a.fraction = frexp(x, &e);
+    a.exponent = e;
+    return a;
+}
+
+static scaled_t quotient(scaled_t a, scaled_t b)
+{
+    scaled_t q = scaled(a.fraction / b.fraction);
+
+    q.exponent += a.exponent - b.exponent;
+    return q;
+}
+
+/* Partial pivoting bounds the ratio, but either component can underflow
+ * before multiplication by a large entry in the pivot row. Divide using
+ * a * conj(b) / |b|^2 with independent exponents throughout. */
+static factor_t multiplier(const cx_t *a, const cx_t *b)
+{
+    scaled_t x = scaled(a->re), y = scaled(a->im);
+    scaled_t u = scaled(b->re), v = scaled(b->im), d;
+    factor_t f;
+
+    if (b->im == 0.0) {
+        f.re = quotient(x, u);
+        f.im = quotient(y, u);
+    } else {
+        d = add_products(product(u, b->re), product(v, b->im));
+        f.re = quotient(add_products(product(x, b->re), product(y, b->im)), d);
+        f.im = quotient(add_products(product(y, b->re), product(x, -b->im)), d);
+    }
+    return f;
+}
+
+/* Below the diagonal only the pivot error estimate needs the multiplier.
+ * Store its magnitude as fraction and binary exponent in the vacated slot. */
+static void store_weight(cx_t *slot, const factor_t *f)
+{
+    scaled_t a = f->re, b = f->im;
+
+    if (a.fraction == 0.0 || (b.fraction != 0.0 &&
+        (a.exponent < b.exponent || (a.exponent == b.exponent &&
+         fabs(a.fraction) < fabs(b.fraction))))) {
+        a = b;
+    }
+    cx_set(slot, fabs(a.fraction), (double)a.exponent);
+}
+
+/* Scale an equation exactly. Before 'first' are stored weight exponents,
+ * from 'first' onward are ordinary coefficients and right-hand sides. */
+static int scale_row(cx_t *row, size_t width, size_t first, int bits,
+                     factor_t *f, long *shift)
+{
+    size_t i;
+    cx_t z;
+
+    for (i = first; i < width; i++) {
+        z.re = ldexp(row[i].re, bits);
+        z.im = ldexp(row[i].im, bits);
+        if (!RPN_FINITE(z.re) || !RPN_FINITE(z.im) ||
+            ldexp(z.re, -bits) != row[i].re || ldexp(z.im, -bits) != row[i].im) {
+            return RPN_E_REAL_OVERFLOW;
+        }
+        row[i] = z;
+    }
+    if (f) {
+        for (i = 0; i < first; i++) {
+            row[i].im += bits;
+        }
+        f->re.exponent += bits;
+        f->im.exponent += bits;
+        *shift -= bits;
+    }
+    return RPN_OK;
+}
+
+/* A small product can itself become a right-hand side, e.g. when
+ * eliminating against the identity. Use available headroom in this
+ * row only. Never reduce the pivot shared by the remaining rows. */
+static int lift_row(cx_t *row, size_t width, size_t first, factor_t *f,
+                    long *shift)
+{
+    size_t j;
+    int e, bits = 0;
+    double largest = 0.0;
+
+    if (f->re.fraction != 0.0 && f->re.exponent < DBL_MIN_EXP) {
+        bits = DBL_MIN_EXP - (int)f->re.exponent;
+    }
+    if (f->im.fraction != 0.0 && f->im.exponent < DBL_MIN_EXP - bits) {
+        bits = DBL_MIN_EXP - (int)f->im.exponent;
+    }
+    if (!bits) {
+        return RPN_OK;
+    }
+    for (j = first; j < width; j++) {
+        if (magnitude(&row[j]) > largest) {
+            largest = magnitude(&row[j]);
+        }
+    }
+    if (largest != 0.0) {
+        frexp(largest, &e);
+        if (bits > DBL_MAX_EXP - 1 - e) {
+            bits = DBL_MAX_EXP - 1 - e;
+        }
+    }
+    return bits > 0 ? scale_row(row, width, first, bits, f, shift) : RPN_OK;
+}
+
+static int subtract_factor(cx_t *dst, const factor_t *f, const cx_t *other)
+{
+    cx_t term;
+
+    term.re = component(add_products(product(f->re, other->re),
+                                     product(f->im, -other->im)));
+    term.im = component(add_products(product(f->re, other->im),
+                                     product(f->im, other->re)));
+    if (!RPN_FINITE(term.re) || !RPN_FINITE(term.im)) {
+        return RPN_E_REAL_OVERFLOW;
+    }
+    return cx_sub(dst, dst, &term);
+}
+
+/* A forward update uses a scaled multiplier. Back substitution uses
+ * the ordinary coefficient in row[k]. On overflow shrink the equation
+ * and all right-hand sides together, then retry the same subtraction. */
+static int update_row(cx_t *row, size_t width, size_t j, size_t k,
+                      const cx_t *other, factor_t *f, long *shift)
+{
+    cx_t value = row[j];
+    int a, b, bits, rc;
+
+    rc = f ? subtract_factor(&value, f, other) :
+             subtract_product(&value, &row[k], other);
+    if (rc == RPN_E_REAL_OVERFLOW) {
+        if (f) {
+            a = (int)row[k].im;  /* exponent saved by store_weight */
+        } else {
+            frexp(magnitude(&row[k]), &a);
+        }
+        frexp(magnitude(other), &b);
+        bits = a + b > DBL_MAX_EXP ? a + b - DBL_MAX_EXP + 3 : 3;
+        rc = scale_row(row, width, f ? k + 1 : 0, -bits, f, shift);
+        if (rc != RPN_OK) {
+            return rc;
+        }
+        return f ? subtract_factor(&row[j], f, other) :
+                   subtract_product(&row[j], &row[k], other);
+    }
+    if (rc == RPN_OK) {
+        row[j] = value;
+    }
+    return rc;
+}
+
+static int eliminate(cx_t *w, size_t n, size_t width, int *sign, long *shift)
+{
+    size_t i, j, k, pivot;
+    cx_t *x = w + n * width;
+    cx_t *row, *top;
+    cx_t tmp;
+    factor_t factor;
+    int rc;
+
+    *sign = 1;
+    *shift = 0;
+    for (k = 0; k < n; k++) {
+        top = w + k * width;
+        pivot = k;
+        for (i = k + 1; i < n; i++) {
+            if (magnitude(&w[i * width + k]) > magnitude(&w[pivot * width + k])) {
+                pivot = i;
+            }
+        }
+        if (pivot != k) {
+            row = w + pivot * width;
+            for (j = 0; j < width; j++) {
+                tmp = top[j];
+                top[j] = row[j];
+                row[j] = tmp;
+            }
+            *sign = -*sign;
+        }
+        if (singular(w, width, k, x)) {
+            return RPN_E_DOMAIN;
+        }
+        for (i = k + 1; i < n; i++) {
+            row = w + i * width;
+            if (magnitude(&row[k]) == 0.0) {
+                continue;
+            }
+            factor = multiplier(&row[k], &top[k]);
+            store_weight(&row[k], &factor);
+            rc = lift_row(row, width, k + 1, &factor, shift);
+            if (rc != RPN_OK) {
+                return rc;
+            }
+            for (j = k + 1; j < width; j++) {
+                rc = update_row(row, width, j, k, &top[j], &factor, shift);
+                if (rc != RPN_OK) {
+                    return rc;
+                }
+            }
+        }
+    }
+    return RPN_OK;
+}
+
 static int determinant(const cx_t *w, size_t n, int sign, long shift,
                        rpn_tag_t type, rpn_value_t *out)
 {
@@ -299,24 +363,28 @@ static int determinant(const cx_t *w, size_t n, int sign, long shift,
 /* Overwrite the appended columns with the solutions, bottom row first. */
 static int back_substitute(cx_t *w, size_t n, size_t width)
 {
-    size_t i, j, k;
+    size_t i, j, k, diagonal;
     cx_t *row;
     int rc;
 
     for (i = n; i > 0; i--) {
-        row = w + (i - 1) * width;
+        diagonal = i - 1;
+        row = w + diagonal * width;
         /* Finish all subtractions before dividing. A retry may rescale
          * every right-hand side in the current row together. */
         for (k = i; k < n; k++) {
             for (j = n; j < width; j++) {
-                rc = update_row(row, width, j, k, &w[k * width + j], NULL);
+                /* Exclude the weights to the left of the diagonal. */
+                rc = update_row(row + diagonal, width - diagonal,
+                                j - diagonal, k - diagonal,
+                                &w[k * width + j], NULL, NULL);
                 if (rc != RPN_OK) {
                     return rc;
                 }
             }
         }
         for (j = n; j < width; j++) {
-            rc = cx_div(&row[j], &row[j], &row[i - 1]);
+            rc = cx_div(&row[j], &row[j], &row[diagonal]);
             if (rc != RPN_OK) {
                 return rc;
             }

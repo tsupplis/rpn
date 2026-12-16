@@ -340,14 +340,20 @@ static int run_line(cli_t *cli, const char *line)
  * (0x1A, the CP/M and DOS end-of-file mark) ends the input.
  * Returns 0 at end of input.
  */
-static int read_line(FILE *f, char *buf, int *toolong, int *ended, int *balance)
+static int read_line(FILE *f, char *buf, int *toolong, int *ended,
+                     int *balance, int *lowest)
 {
     int ch;
     size_t n = 0;
 #if RPN_HAS_ARRAYS
     int comment = 0;
+
+    /* Only a closing bracket can end recovery. A later opening on
+     * the same discarded line must not hide that transition. */
+    *lowest = INT_MAX;
 #else
     (void)balance;
+    (void)lowest;
 #endif
 
     while ((ch = getc(f)) != EOF && ch != 0x1A && ch != '\n') {
@@ -363,6 +369,9 @@ static int read_line(FILE *f, char *buf, int *toolong, int *ended, int *balance)
             (*balance)++;
         } else if (!comment && ch == ']' && *balance > INT_MIN) {
             (*balance)--;
+            if (*balance < *lowest) {
+                *lowest = *balance;
+            }
         }
 #endif
         if (n < READ_CAP) {
@@ -414,18 +423,19 @@ static int process(cli_t *cli, FILE *f)
     int continued;
     int mark;
     int toolong, ended = 0;
-    int balance = 0;
+    int balance = 0, lowest;
 #if RPN_HAS_ARRAYS
-    int discard = 0, depth;
+    int discard = 0, depth = 0;
 #endif
     unsigned long last_token_line = 0;
 
     cli->lineno = 0;
-    while (!cli->done && !ended && read_line(f, line, &toolong, &ended, &balance)) {
+    while (!cli->done && !ended &&
+           read_line(f, line, &toolong, &ended, &balance, &lowest)) {
         cli->lineno++;
 #if RPN_HAS_ARRAYS
         if (discard) {
-            if (balance <= -depth) {
+            if (lowest <= -depth) {
                 discard = balance = 0;
             }
             continue;
@@ -438,12 +448,11 @@ static int process(cli_t *cli, FILE *f)
             report(cli, toolong ? "line longer than 256 characters" :
                                   "continued line longer than 4096 characters");
 #if RPN_HAS_ARRAYS
-            /* Ignore the remaining lines of a damaged literal. Its tail
-             * must never be executed as independent scalar commands. */
-            /* depth covers submitted lines. balance also counts any
-             * opening brackets still buffered by a continuation. */
+            /* depth covers submitted lines. balance includes buffered
+             * continuations. Ignore the tail through the first line
+             * that closes the outer literal, including this line. */
             depth = rpn_cancel_literal(cli->calc);
-            discard = balance > -depth;
+            discard = balance > -depth && lowest > -depth;
             if (!discard) {
                 balance = 0;
             }

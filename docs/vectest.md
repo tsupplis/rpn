@@ -106,6 +106,16 @@ a domain error. The unscaled multiplier would underflow to zero. Also
 check `[[1e200 0][1e-200 1e300]]` with `[1e200 1e300]`. Its solution is
 `[1 1]` and scaling the second row alone would overflow.
 
+With `[[1e308 0 0][1e308 1 0][1e-310 0 1e308]]`, solving for
+`[1e308 1e308 1e308]` must give `[1 0 1]`. The tiny third-row entry
+must not change the ratio between the first two rows. Repeat with
+`5e-324` in place of `1e-310`.
+
+For `[[1e200 1e200][(1,1e-200) 2]]` check the imaginary part of the
+determinant individually. The imaginary multiplier is about `1e-400`,
+but its contribution to the determinant is `-1`. Scale the tiny imaginary
+parts in the solve and inverse checks before comparing them.
+
 ## 4. Scalar functions and examples
 
 Start with `neg`, then `sqrt`, then `sin`. For each function, compare every
